@@ -9,9 +9,10 @@
 //! Windows Terminal import and TOML overrides.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Tab bar dock location within the screen edge.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Dock {
     Top,
@@ -27,7 +28,7 @@ impl Default for Dock {
 }
 
 /// Which monitor scope focus-lost behavior applies to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FocusScope {
     CurrentMonitor,
@@ -41,7 +42,7 @@ impl Default for FocusScope {
 }
 
 /// How a background image is fit into the terminal surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Fit {
     Cover,
@@ -175,11 +176,12 @@ impl Theme {
 }
 
 /// Shell process launch settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Shell {
     pub command: String,
     pub args: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub starting_directory: Option<String>,
 }
 
@@ -194,11 +196,12 @@ impl Default for Shell {
 }
 
 /// Background rendering settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Background {
     /// 0-100 opacity percentage.
     pub opacity: u8,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     pub image_fit: Fit,
 }
@@ -214,7 +217,7 @@ impl Default for Background {
 }
 
 /// Focus-lost behavior.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Behavior {
     pub auto_hide_on_focus_lost: bool,
@@ -231,7 +234,7 @@ impl Default for Behavior {
 }
 
 /// Display / monitor selection.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Display {
     pub follow_mouse_screen: bool,
@@ -248,7 +251,7 @@ impl Default for Display {
 }
 
 /// Font settings.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
 #[serde(default)]
 pub struct Font {
     pub family: String,
@@ -284,6 +287,12 @@ pub struct Config {
     pub scrollback: usize,
     /// Tab bar dock location.
     pub tab_dock: Dock,
+    /// Maximum width of one tab cell (DIPs) for Top/Bottom docks; the grid
+    /// column count is `floor(bar width / tab_max_width)`. Default 180.0.
+    pub tab_max_width: f32,
+    /// Action name → combo string (`"new_tab" → "ctrl+shift+t"`). Empty means
+    /// "use the built-in defaults" (see `crate::input::keymap`).
+    pub keybindings: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -299,6 +308,8 @@ impl Config {
             theme: Theme::default_dark(),
             scrollback: 10000,
             tab_dock: Dock::Top,
+            tab_max_width: 180.0,
+            keybindings: BTreeMap::new(),
         }
     }
 }

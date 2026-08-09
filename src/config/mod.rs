@@ -15,6 +15,7 @@ pub mod model;
 pub mod theme;
 pub mod wt_import;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use model::*;
@@ -79,6 +80,8 @@ struct ConfigFile {
     theme_name: String,
     scrollback: usize,
     tab_dock: Dock,
+    tab_max_width: f32,
+    keybindings: BTreeMap<String, String>,
 }
 
 impl Default for ConfigFile {
@@ -92,6 +95,8 @@ impl Default for ConfigFile {
             theme_name: "yakuake".to_string(),
             scrollback: 10000,
             tab_dock: Dock::Top,
+            tab_max_width: 180.0,
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -177,6 +182,8 @@ fn assemble(
         theme,
         scrollback: file.scrollback,
         tab_dock: file.tab_dock,
+        tab_max_width: file.tab_max_width,
+        keybindings: file.keybindings,
     }
 }
 
@@ -198,6 +205,94 @@ fn extract_theme_overrides(root: &toml::Value) -> toml::Value {
         }
     }
     toml::Value::Table(merged)
+}
+
+/// The serialization mirror of [`ConfigFile`], matching the documented schema
+/// (theme name nested under `[theme]`, top-level `tab_dock`/`tab_max_width`/
+/// `scrollback` before any table). Struct-field order is the TOML key order,
+/// so the top-level scalars come first.
+#[derive(serde::Serialize)]
+struct ConfigFileWrite {
+    tab_dock: String,
+    tab_max_width: f32,
+    scrollback: usize,
+    shell: Shell,
+    background: Background,
+    behavior: Behavior,
+    display: Display,
+    font: Font,
+    theme: ThemeWrite,
+    keybindings: BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize)]
+struct ThemeWrite {
+    name: String,
+    colors: BTreeMap<String, String>,
+    tab_bar: BTreeMap<String, String>,
+}
+
+/// Serialize a runtime [`Config`] back to TOML that [`load_from_str`] loads
+/// back to an equivalent [`Config`] (the round-trip is this module's contract).
+pub fn to_toml_string(cfg: &Config) -> String {
+    let write = ConfigFileWrite {
+        tab_dock: match cfg.tab_dock {
+            Dock::Top => "top",
+            Dock::Bottom => "bottom",
+            Dock::Left => "left",
+            Dock::Right => "right",
+        }
+        .to_string(),
+        tab_max_width: cfg.tab_max_width,
+        scrollback: cfg.scrollback,
+        shell: cfg.shell.clone(),
+        background: cfg.background.clone(),
+        behavior: cfg.behavior.clone(),
+        display: cfg.display.clone(),
+        font: cfg.font.clone(),
+        theme: ThemeWrite {
+            name: cfg.theme_name.clone(),
+            colors: theme_colors_map(&cfg.theme),
+            tab_bar: theme_tab_bar_map(&cfg.theme),
+        },
+        keybindings: cfg.keybindings.clone(),
+    };
+    toml::to_string(&write).expect("serializing a complete config cannot fail")
+}
+
+/// `[theme.colors]`: simple slots then the 16 ANSI colors, in the loader's
+/// flat-name order (it re-keys them into normal/bright via `ANSI_FLAT`).
+fn theme_colors_map(theme: &Theme) -> BTreeMap<String, String> {
+    let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    let mut m = BTreeMap::new();
+    m.insert("background".into(), hex(theme.background));
+    m.insert("foreground".into(), hex(theme.foreground));
+    m.insert("cursor".into(), hex(theme.cursor));
+    m.insert("selection_bg".into(), hex(theme.selection_bg));
+    m.insert("selection_fg".into(), hex(theme.selection_fg));
+    const ANSI_FLAT: [(&str, usize); 16] = [
+        ("black", 0), ("red", 1), ("green", 2), ("yellow", 3), ("blue", 4),
+        ("magenta", 5), ("cyan", 6), ("white", 7), ("bright_black", 8),
+        ("bright_red", 9), ("bright_green", 10), ("bright_yellow", 11),
+        ("bright_blue", 12), ("bright_magenta", 13), ("bright_cyan", 14),
+        ("bright_white", 15),
+    ];
+    for (name, i) in ANSI_FLAT {
+        let c = if i < 8 { theme.normal[i] } else { theme.bright[i - 8] };
+        m.insert(name.to_string(), hex(c));
+    }
+    m
+}
+
+/// `[theme.tab_bar]`: the four slots, hex values.
+fn theme_tab_bar_map(theme: &Theme) -> BTreeMap<String, String> {
+    let hex = |c: Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+    let mut m = BTreeMap::new();
+    m.insert("active_bg".into(), hex(theme.tab_bar.active_bg));
+    m.insert("active_fg".into(), hex(theme.tab_bar.active_fg));
+    m.insert("inactive_bg".into(), hex(theme.tab_bar.inactive_bg));
+    m.insert("inactive_fg".into(), hex(theme.tab_bar.inactive_fg));
+    m
 }
 
 #[cfg(test)]
@@ -309,5 +404,92 @@ active_bg = "#123456"
         let theme = resolve_theme("xterm", &overrides, &None);
         assert_eq!(theme.background, Rgb::new(0x00, 0x00, 0x00));
         assert_eq!(theme.normal[1], Rgb::new(0xcd, 0x00, 0x00));
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_config() {
+        let toml_str = r##"
+tab_dock = "bottom"
+tab_max_width = 220.0
+[shell]
+command = "pwsh.exe"
+[background]
+opacity = 50
+[behavior]
+auto_hide_on_focus_lost = false
+[display]
+follow_mouse_screen = false
+default_screen = 1
+[font]
+family = "Cascadia Mono"
+size = 13.0
+[theme]
+name = "xterm"
+[theme.colors]
+background = "#010203"
+red = "#040506"
+bright_black = "#0a0b0c"
+[theme.tab_bar]
+active_bg = "#123456"
+[keybindings]
+new_tab = "ctrl+shift+n"
+"##;
+        let cfg = crate::config::load_from_str(toml_str);
+        assert_eq!(cfg.tab_dock, Dock::Bottom);
+        assert_eq!(cfg.tab_max_width, 220.0);
+        assert_eq!(cfg.shell.command, "pwsh.exe");
+        assert_eq!(cfg.background.opacity, 50);
+        assert!(!cfg.behavior.auto_hide_on_focus_lost);
+        assert_eq!(cfg.display.default_screen, 1);
+        assert_eq!(cfg.font.size, 13.0);
+        assert_eq!(cfg.theme_name, "xterm");
+        assert_eq!(cfg.theme.background, Rgb::new(0x01, 0x02, 0x03));
+        assert_eq!(cfg.theme.normal[1], Rgb::new(0x04, 0x05, 0x06));
+        assert_eq!(cfg.theme.bright[0], Rgb::new(0x0a, 0x0b, 0x0c));
+        assert_eq!(cfg.theme.tab_bar.active_bg, Rgb::new(0x12, 0x34, 0x56));
+        assert_eq!(cfg.keybindings.get("new_tab").map(String::as_str), Some("ctrl+shift+n"));
+
+        // Round-trip: write then reload; every visible field must survive.
+        let out = to_toml_string(&cfg);
+        let cfg2 = crate::config::load_from_str(&out);
+        assert_eq!(cfg2.tab_dock, Dock::Bottom);
+        assert_eq!(cfg2.tab_max_width, 220.0);
+        assert_eq!(cfg2.shell.command, "pwsh.exe");
+        assert_eq!(cfg2.background.opacity, 50);
+        assert_eq!(cfg2.display.default_screen, 1);
+        assert_eq!(cfg2.font.family, "Cascadia Mono");
+        assert_eq!(cfg2.font.size, 13.0);
+        assert_eq!(cfg2.theme_name, "xterm");
+        assert_eq!(cfg2.theme.background, Rgb::new(0x01, 0x02, 0x03));
+        assert_eq!(cfg2.theme.normal[1], Rgb::new(0x04, 0x05, 0x06));
+        assert_eq!(cfg2.theme.bright[0], Rgb::new(0x0a, 0x0b, 0x0c));
+        assert_eq!(cfg2.theme.tab_bar.active_bg, Rgb::new(0x12, 0x34, 0x56));
+        assert_eq!(cfg2.keybindings.get("new_tab").map(String::as_str), Some("ctrl+shift+n"));
+    }
+
+    #[test]
+    fn default_config_round_trips() {
+        let cfg = Config::default_config();
+        let out = to_toml_string(&cfg);
+        let cfg2 = crate::config::load_from_str(&out);
+        assert_eq!(cfg2.tab_max_width, 180.0);
+        assert_eq!(cfg2.tab_dock, Dock::Top);
+        assert_eq!(cfg2.scrollback, 10000);
+        assert!(cfg2.keybindings.is_empty());
+        assert_eq!(cfg2.theme_name, "yakuake");
+        assert_eq!(cfg2.theme.background, Theme::default_dark().background);
+        assert_eq!(cfg2.theme.foreground, Theme::default_dark().foreground);
+        assert_eq!(cfg2.theme.normal[2], Theme::default_dark().normal[2]);
+        assert_eq!(cfg2.theme.tab_bar.active_bg, Theme::default_dark().tab_bar.active_bg);
+    }
+
+    #[test]
+    fn serialized_output_puts_theme_name_under_theme_table() {
+        let cfg = crate::config::load_from_str("[theme]\nname = \"One Half Dark\"\n");
+        let out = to_toml_string(&cfg);
+        // The documented schema nests the name: `[theme] name = "…"` — the loader's
+        // special `[theme] name` read (config/mod.rs) is what picks it up again.
+        assert!(out.contains("[theme]"), "output was:\n{out}");
+        assert!(out.contains("name = \"One Half Dark\""), "output was:\n{out}");
     }
 }
