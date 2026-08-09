@@ -407,6 +407,8 @@ impl SettingsPanel {
                         if let Err(e) = self.apply_value(row, value) {
                             self.error = Some(e);
                             self.editing = Some((row, buffer));
+                        } else {
+                            self.error = None;
                         }
                     }
                     Err(e) => {
@@ -786,6 +788,32 @@ mod tests {
         p.handle_key(0x0D, false, false, false);
         assert!(p.editing().is_some());
         assert!(p.error().is_some());
+    }
+
+    #[test]
+    fn successful_commit_clears_stale_error() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::General);
+        p.set_focus(4); // tab_max_width (60..1000)
+        // Commit an invalid value → error recorded, edit stays open.
+        p.handle_key(0x0D, false, false, false); // start editing
+        p.handle_key('X' as u16, false, false, false);
+        p.handle_key(0x0D, false, false, false); // "X" is not a number
+        assert!(p.editing().is_some());
+        assert!(p.error().is_some());
+        // Esc discards the bad edit; the stale error must persist for now.
+        p.handle_key(0x1B, false, false, false);
+        assert!(p.editing().is_none());
+        assert!(p.error().is_some());
+        // Commit a valid value → the stale error must clear.
+        p.handle_key(0x0D, false, false, false); // start a fresh edit
+        p.handle_key('1' as u16, false, false, false);
+        p.handle_key('2' as u16, false, false, false);
+        p.handle_key('3' as u16, false, false, false);
+        p.handle_key(0x0D, false, false, false); // commit "123"
+        assert!(p.editing().is_none());
+        assert_eq!(p.error(), None);
+        assert_eq!(p.config().tab_max_width, 123.0);
     }
 
     #[test]
