@@ -195,6 +195,7 @@ impl Keymap {
 - 新增 `pub fn map_key_with(vk, ctrl, shift, alt, focused, km: &Keymap) -> KeyAction`:
   - 第 1 步改 `km.lookup(vk, ctrl, shift, alt)`;其余分支(Shift+PgUp/Ignore、ctrl_passthrough、key_to_char、vt_sequence)逐字不变。
 - `map_key(vk, ctrl, shift, alt, focused)` 保留原签名,转发 `map_key_with(…, &*DEFAULT_KEYMAP)`——现有单元测试零改动。`DEFAULT_KEYMAP` 用 `static DEFAULT_KEYMAP: std::sync::LazyLock<Keymap> = LazyLock::new(Keymap::default);`(每次按键不重建 HashMap)。
+  - **实现说明(Task 5 偏差)**:`map_key` 与 `DEFAULT_KEYMAP` 实际未保留——wndproc 全部改用 `map_key_with(…, &app.keymap)` 后二者在二进制 crate 中成为死代码被移除;原 `map_key` 测试改用等价的 `map_default()` helper(= `map_key_with(…, &Keymap::default())`),31 条断言 1:1 转换,语义不变。
 
 ### 3.4 全局热键
 
