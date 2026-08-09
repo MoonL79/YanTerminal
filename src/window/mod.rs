@@ -1,1 +1,181 @@
-// stub
+//! The application's main window: a frameless, topmost, per-monitor-V2 DPI
+//! aware Win32 window plus its message loop.
+//!
+//! Task 5 builds the window shell that later tasks attach to: the renderer
+//! (Task 7) replaces the flat black `WM_PAINT` fill, and the dropdown / tab
+//! behavior drives this window.
+
+pub mod wndproc;
+
+use std::io;
+
+use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
+use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW,
+    SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage, GWLP_USERDATA, MSG, SPI_GETWORKAREA,
+    WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+use windows::core::PCWSTR;
+
+use crate::config::model::Config;
+
+/// Window class name for the application's single top-level window.
+const CLASS_NAME: &str = "YanTerminalWindow";
+
+/// Initial window height as a fraction of the primary work area's height.
+const HEIGHT_RATIO: f64 = 0.45;
+
+/// The application's frameless topmost window and message loop.
+pub struct App {
+    /// Handle to the top-level window (created in [`App::new`]).
+    hwnd: HWND,
+    /// Message-loop guard; `WM_DESTROY` clears it to exit [`App::run`].
+    running: bool,
+    /// Client-area width in physical pixels, refreshed on `WM_SIZE`.
+    pub(crate) client_width: i32,
+    /// Client-area height in physical pixels, refreshed on `WM_SIZE`.
+    pub(crate) client_height: i32,
+}
+
+impl App {
+    /// Set per-monitor-V2 DPI awareness, register the window class, and create
+    /// the frameless topmost window sized to ~45% of the primary work area.
+    pub fn new(config: &Config) -> io::Result<App> {
+        // Must be called before any window handle exists. Failure is ignored:
+        // the context may already be set (e.g. via an app manifest), in which
+        // case the OS returns ERROR_ACCESS_DENIED.
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        // The config is not consumed yet; trace it so later tasks have a hook.
+        log::debug!("App::new theme background: {:?}", config.theme.background);
+
+        let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.map_err(to_io)?.0);
+
+        // Register the window class. hbrBackground stays null: the client area
+        // is self-drawn (a black FillRect in WM_PAINT until the renderer lands).
+        let class_name = to_wide(CLASS_NAME);
+        let wndclass = WNDCLASSW {
+            style: WNDCLASS_STYLES(0),
+            lpfnWndProc: Some(wndproc::wndproc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: Default::default(),
+            hCursor: Default::default(),
+            hbrBackground: Default::default(),
+            lpszMenuName: PCWSTR::null(),
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+        };
+        if unsafe { RegisterClassW(&wndclass) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        // Initial geometry: full work-area width, ~45% of its height, at the
+        // top of the primary monitor.
+        let mut work_area = RECT::default();
+        unsafe {
+            SystemParametersInfoW(
+                SPI_GETWORKAREA,
+                0,
+                Some(&mut work_area as *mut RECT as *mut core::ffi::c_void),
+                Default::default(),
+            )
+            .map_err(to_io)?;
+        }
+        let x = work_area.left;
+        let y = work_area.top;
+        let width = work_area.right - work_area.left;
+        let height = ((work_area.bottom - work_area.top) as f64 * HEIGHT_RATIO) as i32;
+
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR::null(),
+                WS_POPUP | WS_VISIBLE,
+                x,
+                y,
+                width,
+                height,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+        }
+        .map_err(to_io)?;
+
+        let mut app = App {
+            hwnd,
+            running: true,
+            client_width: 0,
+            client_height: 0,
+        };
+
+        // The synchronous WM_SIZE sent during CreateWindowExW arrives before
+        // GWLP_USERDATA is set, so record the client size directly here.
+        let mut cr = RECT::default();
+        unsafe { GetClientRect(hwnd, &mut cr).map_err(to_io)? };
+        app.client_width = cr.right - cr.left;
+        app.client_height = cr.bottom - cr.top;
+
+        // WndProc -> App wiring. The pointer registered here stays valid for
+        // the synchronous WM_PAINT forced below; `run()` re-registers the live
+        // pointer to the `App` on the caller's stack before dispatching any
+        // queued message.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, &mut app as *mut App as isize);
+            let _ = InvalidateRect(Some(hwnd), None, true);
+            let _ = UpdateWindow(hwnd);
+        }
+
+        Ok(app)
+    }
+
+    /// Enter the message loop until the window is destroyed (`WM_DESTROY`).
+    pub fn run(&mut self) {
+        // Point the wndproc at this exact stack frame for the whole loop.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *mut App as isize);
+        }
+        let mut msg = MSG::default();
+        while self.running {
+            let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+            // 0: WM_QUIT posted; -1: error. Either way the loop ends.
+            if result.0 == 0 || result.0 == -1 {
+                break;
+            }
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    /// The native window handle.
+    ///
+    /// Part of the Task 5 interface contract; consumed by later tasks (renderer,
+    /// dropdown), so the `dead_code` lint is suppressed until then.
+    #[allow(dead_code)]
+    pub fn hwnd(&self) -> HWND {
+        self.hwnd
+    }
+}
+
+/// Encode a Rust string as a null-terminated UTF-16 buffer for Win32 calls.
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Map a windows-rs error to a `std::io::Error`, extracting the Win32 error
+/// code from the low 16 bits of the HRESULT (all APIs used here report
+/// `HRESULT_FROM_WIN32`-encoded system errors).
+fn to_io(e: windows::core::Error) -> io::Error {
+    io::Error::from_raw_os_error(e.code().0 & 0xFFFF)
+}
