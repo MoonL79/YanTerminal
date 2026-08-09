@@ -9,21 +9,28 @@
 use std::sync::mpsc::TryRecvError;
 use std::time::Instant;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, SetWindowPos,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, PostMessageW,
+    SetForegroundWindow, SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER,
 };
 
 use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
-use super::{grid_cells, App};
-use crate::input::{map_key, KeyAction};
+use super::App;
+use crate::input::{map_key, AppAction, KeyAction, MoveDir};
+use crate::tabs::bar::{close_button_at, tab_cells, tab_index_at};
+use crate::tabs::cwd::read_process_cwd;
+use crate::tabs::manager::TabId;
+use crate::terminal::emulation::TerminalPane;
 use crate::terminal::pty::{PtyEvent, WM_APP_FG_CHANGED, WM_APP_PTY_DATA, WM_APP_PTY_EXITED};
 
 /// The window procedure: forwards messages to the [`App`] via `GWLP_USERDATA`.
@@ -48,26 +55,15 @@ pub unsafe extern "system" fn wndproc(
                     return LRESULT(0);
                 }
                 // Record the client size (low word = width, high word = height)
-                // and resize the swap chain. DirectComposition does not
-                // auto-invalidate, so force a repaint to push the new frame.
+                // and re-lay-out: the swap chain is full-client, the terminal
+                // grid is client-minus-tab-bar, and the active pane/PTY are
+                // resized in step. DirectComposition does not auto-invalidate,
+                // so relayout forces a repaint.
                 WM_SIZE => {
                     let size = lparam.0 as u32;
                     app.client_width = (size & 0xFFFF) as i32;
                     app.client_height = ((size >> 16) & 0xFFFF) as i32;
-                    if let Some(renderer) = app.renderer.as_mut() {
-                        let metrics = renderer.metrics();
-                        let cells = grid_cells(app.client_width, app.client_height, &metrics);
-                        let _ = renderer.resize(app.client_width as f32, app.client_height as f32, cells);
-                        // Keep the emulation pane and the ConPTY in step with
-                        // the window (Task 7 left the pane at 80x24).
-                        if let Some(pane) = app.pane.as_mut() {
-                            pane.resize(cells.0, cells.1);
-                        }
-                        if let Some(pty) = app.pty.as_ref() {
-                            let _ = pty.resize(cells.0 as u16, cells.1 as u16);
-                        }
-                        let _ = InvalidateRect(Some(hwnd), None, true);
-                    }
+                    app.relayout();
                     return LRESULT(0);
                 }
                 // Per-monitor V2: lParam holds a pointer to the suggested RECT.
@@ -88,7 +84,8 @@ pub unsafe extern "system" fn wndproc(
                 // Interpolate the window rectangle within the work area of the
                 // monitor the window is currently on, and move the window.
                 // SWP_HIDEWINDOW hides it once a collapse finishes; during the
-                // slide it stays shown (SWP_SHOWWINDOW).
+                // slide it stays shown (SWP_SHOWWINDOW). Titles are polled on
+                // the same tick (throttled inside the manager).
                 WM_TIMER => {
                     if wparam.0 == 1 {
                         let wa = super::hotkey::monitor_work_area(
@@ -110,33 +107,53 @@ pub unsafe extern "system" fn wndproc(
                             r.3,
                             SWP_NOZORDER | SWP_NOACTIVATE | flags,
                         );
+                        if app.manager.poll_titles() {
+                            let _ = InvalidateRect(Some(hwnd), None, true);
+                        }
                     }
                     return LRESULT(0);
                 }
                 // Validate the client area (the swap chain owns the pixels),
-                // then re-render the pane into the DirectComposition surface.
+                // then re-render the active pane and the tab bar into the
+                // DirectComposition surface. When every tab is closed (the last
+                // one hides the window, which is mid-collapse), a blank pane
+                // keeps the terminal area from showing a stale frame.
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
                     if !hdc.is_invalid() {
                         let _ = EndPaint(hwnd, &ps);
                     }
-                    if let (Some(renderer), Some(pane)) = (app.renderer.as_mut(), app.pane.as_ref())
-                    {
-                        let metrics = renderer.metrics();
-                        let cells = grid_cells(app.client_width, app.client_height, &metrics);
-                        // RenderableContent is consumed by value (its display
-                        // iterator is not Clone), so build it fresh from the pane.
-                        let _ = renderer.render(pane.content(), cells);
+                    let (tab_rect, terminal_rect) = app.terminal_layout();
+                    let cells = app.terminal_cells();
+                    if let Some(renderer) = app.renderer.as_mut() {
+                        match app.manager.active_pane() {
+                            Some(pane) => {
+                                let _ = renderer.render(pane.content(), cells, terminal_rect);
+                            }
+                            None => {
+                                let blank = TerminalPane::new(cells.0, cells.1, 0);
+                                let _ = renderer.render(blank.content(), cells, terminal_rect);
+                            }
+                        }
+                        let items = app.manager.tab_bar_items();
+                        let bar_cells = tab_cells(
+                            &items,
+                            app.manager.matrix.dock,
+                            app.manager.matrix.dims(),
+                            app.manager.matrix.fixed,
+                            tab_rect,
+                        );
+                        let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
                     }
                     return LRESULT(0);
                 }
                 // Key down: map the virtual key + modifier state to bytes to
-                // write into the PTY, or to an app action. `focused = true` is
-                // a minimal default — the key event was targeted at this
-                // window. F12 no longer appears here: it is a registered
-                // global hotkey (Task 13) delivered as WM_HOTKEY, so the
-                // system never sends us WM_KEYDOWN for it.
+                // write into the active tab's PTY, or to an app action.
+                // `focused = true` is a minimal default — the key event was
+                // targeted at this window. F12 no longer appears here: it is a
+                // registered global hotkey (Task 13) delivered as WM_HOTKEY, so
+                // the system never sends us WM_KEYDOWN for it.
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
                     // GetKeyState returns i16; the high bit (pressed) is set iff
@@ -146,92 +163,162 @@ pub unsafe extern "system" fn wndproc(
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     match map_key(vk, ctrl, shift, alt, true) {
                         KeyAction::PassThrough(bytes) => {
-                            if let Some(pty) = app.pty.as_ref() {
-                                let _ = pty.write(&bytes);
+                            if let Some(tab) = app.manager.active_mut() {
+                                let _ = tab.pty.write(&bytes);
                             }
                         }
-                        // Task 15 wires these into the tab manager; log for now.
-                        KeyAction::App(action) => log::warn!("app action placeholder: {action:?}"),
-                        KeyAction::Ignore => {}
+                        KeyAction::App(action) => dispatch_app_action(hwnd, app, action),
+                        KeyAction::Ignore => {
+                            // Shift+PgUp / Shift+PgDn (mapped to Ignore) scroll
+                            // the active pane a screenful.
+                            if shift && !ctrl && !alt && (vk == 0x21 || vk == 0x22) {
+                                let rows = app.terminal_cells().1 as i32;
+                                let screen = (rows - 1).max(1);
+                                let dir = if vk == 0x21 { -1 } else { 1 };
+                                if let Some(tab) = app.manager.active_mut() {
+                                    tab.pane.scroll_display(dir * screen);
+                                }
+                                let _ = InvalidateRect(Some(hwnd), None, true);
+                            }
+                        }
                     }
                     return LRESULT(0);
                 }
                 // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
                 // already handled; swallow it so characters are not doubled.
                 WM_CHAR => return LRESULT(0),
-                // Left-button press: anchor the selection drag at the pointer
-                // and clear any previous selection. No xterm mouse-report
-                // sequence is sent — v1 does drag-to-select only.
+                // Left-button press: a press inside the tab bar focuses (or, on
+                // the close box, closes) the tab and starts a drag; a press in
+                // the terminal anchors the selection drag.
                 WM_LBUTTONDOWN => {
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                    let (tab_rect, _terminal_rect) = app.terminal_layout();
+                    let on_bar = tab_index_at(
+                        (x, y),
+                        app.manager.matrix.dock,
+                        app.manager.matrix.dims(),
+                        app.manager.matrix.fixed,
+                        tab_rect,
+                    );
+                    if let Some(idx) = on_bar {
+                        let items = app.manager.tab_bar_items();
+                        if idx < items.len() {
+                            let id = TabId(items[idx].id as u32);
+                            let bar_cells = tab_cells(
+                                &items,
+                                app.manager.matrix.dock,
+                                app.manager.matrix.dims(),
+                                app.manager.matrix.fixed,
+                                tab_rect,
+                            );
+                            if close_button_at((x, y), bar_cells[idx].rect) {
+                                app.manager.close_tab(id);
+                                if app.manager.len() == 0 && app.dropdown.visible {
+                                    app.dropdown.toggle();
+                                }
+                            } else {
+                                app.manager.focus(id);
+                                app.tab_drag = Some(id);
+                            }
+                        }
+                        app.relayout();
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+                    // Terminal selection.
                     if let Some(renderer) = app.renderer.as_ref() {
                         app.mouse.metrics = renderer.metrics();
                     }
                     app.mouse.origin = (x, y);
                     app.mouse.current = (x, y);
                     app.mouse.selecting = true;
-                    if let Some(pane) = app.pane.as_mut() {
-                        pane.clear_selection();
+                    if let Some(tab) = app.manager.active_mut() {
+                        tab.pane.clear_selection();
                     }
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     return LRESULT(0);
                 }
-                // Left-button drag: track the pointer and extend the selection
-                // over the linear cell range spanned by origin..current.
+                // Left-button drag: reorder a tab dragged across the bar, or
+                // extend the terminal selection.
                 WM_MOUSEMOVE => {
-                    if app.mouse.selecting {
-                        let x = (lparam.0 & 0xFFFF) as i32 as f32;
-                        let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
-                        app.mouse.current = (x, y);
-                        if let Some(renderer) = app.renderer.as_ref() {
-                            let cols =
-                                grid_cells(app.client_width, app.client_height, &renderer.metrics()).0;
-                            if let Some((start, end)) = app.mouse.selection_range(cols) {
-                                if let Some(pane) = app.pane.as_mut() {
-                                    pane.set_selection_linear(start, end, cols);
+                    let x = (lparam.0 & 0xFFFF) as i32 as f32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                    if let Some(drag) = app.tab_drag {
+                        let (tab_rect, _) = app.terminal_layout();
+                        let mut moved = false;
+                        if let Some(idx) = tab_index_at(
+                            (x, y),
+                            app.manager.matrix.dock,
+                            app.manager.matrix.dims(),
+                            app.manager.matrix.fixed,
+                            tab_rect,
+                        ) {
+                            let items = app.manager.tab_bar_items();
+                            let current = items.iter().position(|it| it.id == drag.0 as usize);
+                            let target = if idx < items.len() { Some(idx) } else { None };
+                            if let (Some(ci), Some(ti)) = (current, target) {
+                                if ci != ti {
+                                    let dir = if ti < ci { MoveDir::Left } else { MoveDir::Right };
+                                    for _ in 0..ci.abs_diff(ti) {
+                                        app.manager.move_tab_id(drag, dir);
+                                    }
+                                    moved = true;
                                 }
+                            }
+                        }
+                        if moved {
+                            let _ = InvalidateRect(Some(hwnd), None, true);
+                        }
+                        return LRESULT(0);
+                    }
+                    if app.mouse.selecting {
+                        app.mouse.current = (x, y);
+                        let cols = app.terminal_cells().0;
+                        if let Some((start, end)) = app.mouse.selection_range(cols) {
+                            if let Some(tab) = app.manager.active_mut() {
+                                tab.pane.set_selection_linear(start, end, cols);
                             }
                         }
                         let _ = InvalidateRect(Some(hwnd), None, true);
                     }
                     return LRESULT(0);
                 }
-                // Left-button release: finalize the selection (the pointer may
-                // have moved since the last MOUSEMOVE). Only a real drag — the
-                // pointer physically moved while pressed, or the range spans
-                // more than one cell — copies the selected text; a plain click
-                // clears the selection without touching the clipboard (an
-                // accidental click-to-focus must not clobber it, R10). The
-                // selection stays visible after a drag.
+                // Left-button release: end a tab-bar drag; otherwise finalize
+                // the selection. Only a real drag — the pointer physically
+                // moved while pressed, or the range spans more than one cell —
+                // copies the selected text; a plain click clears the selection
+                // without touching the clipboard (an accidental click-to-focus
+                // must not clobber it).
                 WM_LBUTTONUP => {
+                    if app.tab_drag.take().is_some() {
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
                     app.mouse.current = (x, y);
-                    let cols = app
-                        .renderer
-                        .as_ref()
-                        .map(|r| grid_cells(app.client_width, app.client_height, &r.metrics()).0);
-                    if let Some(cols) = cols {
-                        if app.mouse.is_drag(cols) {
-                            if let Some((start, end)) = app.mouse.selection_range(cols) {
-                                if let Some(pane) = app.pane.as_mut() {
-                                    pane.set_selection_linear(start, end, cols);
-                                }
+                    let cols = app.terminal_cells().0;
+                    if app.mouse.is_drag(cols) {
+                        if let Some((start, end)) = app.mouse.selection_range(cols) {
+                            if let Some(tab) = app.manager.active_mut() {
+                                tab.pane.set_selection_linear(start, end, cols);
                             }
-                            if let Some(pane) = app.pane.as_ref() {
-                                if let Some(text) = pane.selection_to_string() {
-                                    if !text.is_empty() {
-                                        copy_to_clipboard(hwnd, &text);
-                                    }
-                                }
+                        }
+                        if let Some(text) = app
+                            .manager
+                            .active_pane()
+                            .and_then(|p| p.selection_to_string())
+                        {
+                            if !text.is_empty() {
+                                copy_to_clipboard(hwnd, &text);
                             }
-                        } else {
-                            // Plain click: no copy, and don't leave a stale
-                            // one-cell highlight behind.
-                            if let Some(pane) = app.pane.as_mut() {
-                                pane.clear_selection();
-                            }
+                        }
+                    } else {
+                        // Plain click: no copy, and don't leave a stale
+                        // one-cell highlight behind.
+                        if let Some(tab) = app.manager.active_mut() {
+                            tab.pane.clear_selection();
                         }
                     }
                     app.mouse.selecting = false;
@@ -241,22 +328,47 @@ pub unsafe extern "system" fn wndproc(
                 // Right / middle button: paste the clipboard into the shell.
                 WM_RBUTTONUP | WM_MBUTTONUP => {
                     if let Some(text) = paste_from_clipboard() {
-                        if let Some(pty) = app.pty.as_ref() {
-                            let _ = pty.write(text.as_bytes());
+                        if let Some(tab) = app.manager.active_mut() {
+                            let _ = tab.pty.write(text.as_bytes());
                         }
                     }
                     return LRESULT(0);
                 }
-                // Mouse wheel: Ctrl → zoom font size; otherwise scroll the
-                // display 3 lines per wheel notch.
+                // Mouse wheel: over the tab bar it navigates tabs; otherwise
+                // Ctrl zooms the font, and plain wheel scrolls the display 3
+                // lines per notch.
                 WM_MOUSEWHEEL => {
                     let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
                     // WM_MOUSEWHEEL is delivered to the window under the cursor
                     // regardless of focus, so GetKeyState (thread message-queue
-                    // keyboard state) may not have seen the Ctrl press — focus
-                    // on expand is deferred to Task 15 (R10). GetAsyncKeyState
-                    // reads the physical key state, focus-independent.
+                    // keyboard state) may not have seen the Ctrl press.
+                    // GetAsyncKeyState reads the physical key state.
                     let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+
+                    // The wheel's lParam is in screen space; convert to client
+                    // space to hit-test the tab bar.
+                    let sx = (lparam.0 & 0xFFFF) as i32 as i16 as i32;
+                    let sy = ((lparam.0 >> 16) & 0xFFFF) as i32 as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    let on_bar = ScreenToClient(hwnd, &mut pt).as_bool()
+                        && {
+                            let (tab_rect, _) = app.terminal_layout();
+                            let (x, y, w, h) = tab_rect;
+                            (pt.x as f32) >= x
+                                && (pt.x as f32) < x + w
+                                && (pt.y as f32) >= y
+                                && (pt.y as f32) < y + h
+                        };
+                    if on_bar {
+                        if delta < 0 {
+                            app.manager.navigate(MoveDir::Right);
+                        } else if delta > 0 {
+                            app.manager.navigate(MoveDir::Left);
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
+
                     if ctrl {
                         if delta > 0 {
                             app.zoom_in();
@@ -266,8 +378,8 @@ pub unsafe extern "system" fn wndproc(
                     } else {
                         let dir = delta.signum() as i32;
                         if dir != 0 {
-                            if let Some(pane) = app.pane.as_mut() {
-                                pane.scroll_display(dir * 3);
+                            if let Some(tab) = app.manager.active_mut() {
+                                tab.pane.scroll_display(dir * 3);
                             }
                         }
                         let _ = InvalidateRect(Some(hwnd), None, true);
@@ -277,11 +389,12 @@ pub unsafe extern "system" fn wndproc(
                 // Global F12 hotkey (registered in App::run). When about to
                 // EXPAND (window currently hidden), teleport to the target
                 // monitor first — the mouse's screen (follow_mouse_screen) or
-                // the configured default_screen — then toggle. A collapse
-                // stays in place on its current monitor.
+                // the configured default_screen — then toggle and take focus.
+                // A collapse stays in place on its current monitor.
                 WM_HOTKEY => {
                     if wparam.0 as i32 == super::hotkey::HOTKEY_ID {
-                        if !app.dropdown.visible {
+                        let expanding = !app.dropdown.visible;
+                        if expanding {
                             let id = if app.display.follow_mouse_screen {
                                 super::hotkey::mouse_monitor_id()
                             } else {
@@ -290,48 +403,33 @@ pub unsafe extern "system" fn wndproc(
                             super::hotkey::set_window_to_monitor(hwnd, id);
                         }
                         app.dropdown.toggle();
+                        if expanding {
+                            let _ = SetForegroundWindow(hwnd);
+                        }
                     }
                     return LRESULT(0);
                 }
-                // PTY reader-thread wake-up: drain every chunk queued on the
-                // channel, feed it to the emulation pane, then write back any
-                // requests the emulation made to the PTY (e.g. the CPR reply
-                // `ESC[1;1R` answering cmd.exe's DSR query `ESC[6n`). Skipping
-                // the write-back hangs the shell at a blank prompt.
+                // PTY reader-thread wake-up (data): drain every event queued on
+                // the channel and route each by pid to its tab. Data feeds the
+                // pane (which may produce PTY writes, e.g. the CPR reply
+                // `ESC[1;1R` answering cmd.exe's DSR query `ESC[6n` — skipping
+                // the write-back hangs the shell at a blank prompt); an Exited
+                // event (Ctrl+D at the prompt) closes the tab.
                 WM_APP_PTY_DATA => {
-                    if app.pane.is_some() && app.pty.is_some() {
-                        if let Some(rx) = app.pty_rx.as_ref() {
-                            loop {
-                                match rx.try_recv() {
-                                    Ok(PtyEvent::Data(chunk)) => {
-                                        if let Some(pane) = app.pane.as_mut() {
-                                            pane.feed(&chunk);
-                                        }
-                                    }
-                                    Ok(PtyEvent::Exited) => {
-                                        log::warn!("PTY child exited");
-                                        break;
-                                    }
-                                    Err(TryRecvError::Empty) => break,
-                                    Err(TryRecvError::Disconnected) => break,
-                                }
-                            }
-                        }
-                        if let (Some(pane), Some(pty)) = (app.pane.as_mut(), app.pty.as_ref()) {
-                            for text in pane.take_pty_writes() {
-                                let _ = pty.write(text.as_bytes());
-                            }
-                        }
-                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    drain_pty(app);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    if app.manager.len() == 0 && app.dropdown.visible {
+                        app.dropdown.toggle();
                     }
                     return LRESULT(0);
                 }
-                // The child process exited (EOF on the output pipe). Task 15
-                // wires real tab-close semantics; drain the channel for now.
+                // The child process exited (EOF on the output pipe). Drain the
+                // channel like the data wake-up so an exit never goes stale.
                 WM_APP_PTY_EXITED => {
-                    log::warn!("PTY exited (WM_APP_PTY_EXITED)");
-                    if let Some(rx) = app.pty_rx.as_ref() {
-                        while let Ok(_) = rx.try_recv() {}
+                    drain_pty(app);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    if app.manager.len() == 0 && app.dropdown.visible {
+                        app.dropdown.toggle();
                     }
                     return LRESULT(0);
                 }
@@ -366,5 +464,101 @@ pub unsafe extern "system" fn wndproc(
             }
         }
         DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+/// Drain the PTY event channel, routing every event by pid to its tab.
+///
+/// `Data` feeds the owning tab's pane and flushes any emulation-requested
+/// writes (the CPR reply); `Exited` (the shell's Ctrl+D / EOF) closes the tab.
+/// Both `WM_APP_PTY_DATA` and `WM_APP_PTY_EXITED` call this so an event never
+/// goes stale regardless of which wake-up posts it.
+fn drain_pty(app: &mut App) {
+    loop {
+        match app.pty_rx.try_recv() {
+            Ok(PtyEvent::Data { pid, bytes }) => {
+                if let Some(id) = app.manager.tab_for_pid(pid) {
+                    app.manager.on_data(id, &bytes);
+                }
+            }
+            Ok(PtyEvent::Exited { pid }) => {
+                app.manager.close_tab_by_pid(pid);
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+/// Execute an application-level action on the tab manager / window.
+fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
+    match action {
+        AppAction::NewTab => {
+            // Inherit the active tab's CWD so `cd …; Ctrl+Shift+T` keeps the
+            // directory (Task 15's inherited-cwd requirement).
+            let cwd_str = app
+                .manager
+                .active_id()
+                .and_then(|id| app.manager.pty_pid(id))
+                .and_then(read_process_cwd)
+                .map(|p| p.to_string_lossy().into_owned());
+            if let Err(e) = app.manager.new_tab(cwd_str.as_deref()) {
+                log::error!("new tab failed: {e}");
+            }
+            app.relayout();
+        }
+        AppAction::CloseTab => {
+            if let Some(id) = app.manager.active_id() {
+                app.manager.close_tab(id);
+            }
+            // Closing the last tab hides the drop-down (Ctrl+D semantics).
+            if app.manager.len() == 0 && app.dropdown.visible {
+                app.dropdown.toggle();
+            }
+            app.relayout();
+        }
+        AppAction::NavigateTab(dir) => {
+            app.manager.navigate(dir);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+        }
+        AppAction::MoveTab(dir) => {
+            app.manager.move_tab(dir);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
+        }
+        AppAction::ZoomIn => app.zoom_in(),
+        AppAction::ZoomOut => app.zoom_out(),
+        AppAction::Copy => {
+            if let Some(text) = app.manager.active_pane().and_then(|p| p.selection_to_string()) {
+                if !text.is_empty() {
+                    copy_to_clipboard(hwnd, &text);
+                }
+            }
+        }
+        AppAction::Paste => {
+            if let Some(text) = paste_from_clipboard() {
+                if let Some(tab) = app.manager.active_mut() {
+                    let _ = tab.pty.write(text.as_bytes());
+                }
+            }
+        }
+        AppAction::ToggleFullHeight => {
+            let ratio = if app.dropdown.height_ratio >= 1.0 {
+                app.base_height_ratio
+            } else {
+                1.0
+            };
+            app.dropdown.height_ratio = ratio;
+        }
+        AppAction::ToggleVisible => {
+            // F12 arrives as WM_HOTKEY, never as a WM_KEYDOWN app action, so
+            // this binding is unreachable in practice; nothing to do.
+        }
+        AppAction::Quit => {
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0)) };
+        }
+        AppAction::None => {}
     }
 }

@@ -31,11 +31,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use self::drop_down::DropDown;
-use crate::config::model::{Behavior, Config, Display, Font};
+use crate::config::model::{Behavior, Config, Display, Font, Theme};
 use crate::input::mouse::MouseState;
-use crate::terminal::emulation::TerminalPane;
+use crate::tabs::bar::{layout_rects, tab_cells};
+use crate::tabs::manager::{TabId, TabManager};
 use crate::terminal::font::{FontEngine, TextMetrics};
-use crate::terminal::pty::{Pty, PtyEvent};
+use crate::terminal::pty::PtyEvent;
 use crate::terminal::renderer::Renderer;
 
 /// Window class name for the application's single top-level window.
@@ -53,16 +54,12 @@ pub struct App {
     pub(crate) client_height: i32,
     /// Direct2D/DirectComposition renderer (created in [`App::new`]).
     renderer: Option<Renderer>,
-    /// Terminal emulation pane driving the renderer.
-    pane: Option<TerminalPane>,
-    /// ConPTY child running the configured shell (spawned in [`App::new`]).
-    ///
-    /// `WM_KEYDOWN` writes mapped bytes into it; `WM_APP_PTY_DATA` reads its
-    /// output back through `pty_rx` and into `pane`.
-    pty: Option<Pty>,
+    /// Tab manager owning every tab's pane + PTY and the pid→tab routing
+    /// (Task 15). Replaces the single-pane/single-PTY fields of earlier tasks.
+    manager: TabManager,
     /// Receiver side of the PTY reader-thread channel, drained on every
-    /// `WM_APP_PTY_DATA` wake-up.
-    pty_rx: Option<mpsc::Receiver<PtyEvent>>,
+    /// `WM_APP_PTY_DATA` / `WM_APP_PTY_EXITED` wake-up.
+    pty_rx: mpsc::Receiver<PtyEvent>,
     /// Drop-down dock / slide-animation state (Task 12). A plain value: it
     /// holds no Win32 handles, so it moves with the `App` freely.
     dropdown: DropDown,
@@ -70,10 +67,18 @@ pub struct App {
     behavior: Behavior,
     /// Display / monitor selection (Task 13): follow-mouse vs default screen.
     display: Display,
-    /// The live font config; `font.size` is mutated by zoom (Ctrl+wheel).
+    /// The live font config; `font.size` is mutated by zoom (Ctrl+= / Ctrl+-).
     font_cfg: Font,
+    /// The drop-down's non-full-height ratio, restored when `ToggleFullHeight`
+    /// switches back off.
+    base_height_ratio: f32,
+    /// The tab being drag-reordered in the tab bar (set on `WM_LBUTTONDOWN`
+    /// over a tab cell, cleared on `WM_LBUTTONUP`).
+    tab_drag: Option<TabId>,
     /// Mouse drag state for text selection (Task 14).
     mouse: MouseState,
+    /// The resolved theme (tab-bar colors are re-read every paint).
+    theme: Theme,
 }
 
 impl App {
@@ -152,20 +157,33 @@ impl App {
             let _ = SetTimer(Some(hwnd), 1, 8, None);
         }
 
+        // Terminal / tab-manager wiring. The renderer needs the window handle
+        // (it owns the swap chain); the tab manager needs the renderer's font
+        // metrics — via [`App::relayout`] — plus the PTY channel it clones into
+        // every tab's reader thread. Everything is created before the `App`
+        // struct so construction can fail cleanly with `?`.
+        let font = FontEngine::new(&config.font)?;
+        let renderer = Renderer::new(hwnd, &font, &config.theme, &config.background)?;
+        let (pty_tx, pty_rx) = mpsc::channel();
+        let manager = TabManager::new(config, hwnd, pty_tx)?;
+
+        let base_height_ratio = dropdown.height_ratio;
         let mut app = App {
             hwnd,
             running: true,
             client_width: 0,
             client_height: 0,
-            renderer: None,
-            pane: None,
-            pty: None,
-            pty_rx: None,
+            renderer: Some(renderer),
+            manager,
+            pty_rx,
             dropdown,
             behavior: config.behavior.clone(),
             display: config.display.clone(),
             font_cfg: config.font.clone(),
+            base_height_ratio,
+            tab_drag: None,
             mouse: MouseState::default(),
+            theme: config.theme.clone(),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -175,35 +193,30 @@ impl App {
         app.client_width = cr.right - cr.left;
         app.client_height = cr.bottom - cr.top;
 
-        // Build the renderer, spawn the configured shell inside a ConPTY, and
-        // push the first frame.
-        //
-        // DirectComposition does not auto-invalidate, so the explicit render
-        // here is what makes the text visible before any WM_PAINT arrives.
-        // The pane starts empty; the shell's prompt arrives asynchronously via
-        // WM_APP_PTY_DATA → feed → take_pty_writes → write (the loop wired in
-        // the wndproc below).
-        let font = FontEngine::new(&config.font)?;
-        let mut renderer = Renderer::new(hwnd, &font, &config.theme, &config.background)?;
-        let cells = grid_cells(app.client_width, app.client_height, &font.metrics);
-        let (pty_tx, pty_rx) = mpsc::channel();
-        let pty = Pty::spawn(
-            &config.shell.command,
-            &config.shell.args,
-            config.shell.starting_directory.as_deref(),
-            cells.0 as u16,
-            cells.1 as u16,
-            pty_tx,
-            hwnd,
-        )?;
-        let pane = TerminalPane::new(cells.0, cells.1, config.scrollback);
-        // RenderableContent is consumed by value (its display iterator is not
-        // Clone), so build it fresh from the pane each frame.
-        renderer.render(pane.content(), cells)?;
-        app.renderer = Some(renderer);
-        app.pane = Some(pane);
-        app.pty = Some(pty);
-        app.pty_rx = Some(pty_rx);
+        // Size the first tab's grid to the terminal area (client minus the tab
+        // bar), resize the swap chain to the full client, and push the first
+        // frame. DirectComposition does not auto-invalidate, so the explicit
+        // render here is what makes the text visible before any WM_PAINT
+        // arrives. The pane starts empty; the shell's prompt arrives
+        // asynchronously via WM_APP_PTY_DATA → on_data (the loop wired in the
+        // wndproc below).
+        app.relayout();
+        let (tab_rect, terminal_rect) = app.terminal_layout();
+        let cells = app.terminal_cells();
+        if let (Some(renderer), Some(pane)) = (app.renderer.as_mut(), app.manager.active_pane()) {
+            let _ = renderer.render(pane.content(), cells, terminal_rect);
+        }
+        let items = app.manager.tab_bar_items();
+        let bar_cells = tab_cells(
+            &items,
+            app.manager.matrix.dock,
+            app.manager.matrix.dims(),
+            app.manager.matrix.fixed,
+            tab_rect,
+        );
+        if let Some(renderer) = app.renderer.as_mut() {
+            let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
+        }
 
         // WndProc -> App wiring. The pointer registered here stays valid for
         // the synchronous WM_PAINT forced below; `run()` re-registers the live
@@ -289,7 +302,7 @@ impl App {
     }
 
     /// Zoom the font by `step` points (clamped to 6..32), rebuilding the font
-    /// engine, renderer, grid and ConPTY size when the size actually changes.
+    /// engine and relaying out when the size actually changes.
     ///
     /// Shared with Task 15's Ctrl+= / Ctrl+- app actions. Mouse wheel zoom
     /// (Ctrl+wheel, Task 14) calls [`Self::zoom_in`] / [`Self::zoom_out`].
@@ -302,19 +315,10 @@ impl App {
         let Some(font) = FontEngine::new(&self.font_cfg).ok() else { return };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_font(&font);
-            let metrics = renderer.metrics();
-            let cells = grid_cells(self.client_width, self.client_height, &metrics);
-            let _ = renderer.resize(self.client_width as f32, self.client_height as f32, cells);
-            if let Some(pane) = self.pane.as_mut() {
-                pane.resize(cells.0, cells.1);
-            }
-            if let Some(pty) = self.pty.as_ref() {
-                let _ = pty.resize(cells.0 as u16, cells.1 as u16);
-            }
-            unsafe {
-                let _ = InvalidateRect(Some(self.hwnd), None, true);
-            }
         }
+        // Recompute the grid from the (now smaller/larger) cell metrics and
+        // resize the swap chain + active pane + active PTY.
+        self.relayout();
     }
 
     /// Zoom in one point (Ctrl+wheel up / Task 15 Ctrl+=).
@@ -325,6 +329,45 @@ impl App {
     /// Zoom out one point (Ctrl+wheel down / Task 15 Ctrl+-).
     pub fn zoom_out(&mut self) {
         self.zoom(-1.0);
+    }
+
+    /// Recompute the terminal grid size from the current client area, resize
+    /// the swap chain / active pane / active PTY to match, and repaint.
+    fn relayout(&mut self) {
+        let (cols, rows) = self.terminal_cells();
+        if let Some(renderer) = self.renderer.as_mut() {
+            let _ = renderer.resize(
+                self.client_width as f32,
+                self.client_height as f32,
+                (cols, rows),
+            );
+        }
+        self.manager.set_cells(cols, rows);
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// The tab-bar and terminal rectangles `(tab, terminal)` for the current
+    /// client size, given the manager's dock and matrix dims.
+    fn terminal_layout(&self) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+        layout_rects(
+            self.manager.matrix.dock,
+            self.manager.matrix.dims(),
+            self.client_width as f32,
+            self.client_height as f32,
+        )
+    }
+
+    /// The terminal grid `(cols, rows)` that fits the current client size
+    /// minus the tab bar.
+    fn terminal_cells(&self) -> (usize, usize) {
+        let metrics = self.renderer.as_ref().map(|r| r.metrics());
+        let (_, terminal_rect) = self.terminal_layout();
+        match metrics {
+            Some(m) => grid_cells(terminal_rect.2 as i32, terminal_rect.3 as i32, &m),
+            None => (80, 24),
+        }
     }
 }
 

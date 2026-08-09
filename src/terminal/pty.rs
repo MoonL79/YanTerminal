@@ -8,6 +8,9 @@
 //! exits, the reader thread sends [`PtyEvent::Exited`] (and posts
 //! [`WM_APP_PTY_EXITED`]).
 //!
+//! Every event carries the child PID so the tab manager (Task 15) can route a
+//! background tab's output to the right pane and identify which tab exited.
+//!
 //! [ConPTY]: https://learn.microsoft.com/en-us/windows/console/pseudoconsole
 
 use std::ffi::c_void;
@@ -40,10 +43,11 @@ pub const WM_APP_FG_CHANGED: u32 = 0x8000 + 3;
 /// Events produced by the PTY reader thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PtyEvent {
-    /// A chunk of output read from the pseudo console.
-    Data(Vec<u8>),
+    /// A chunk of output read from the pseudo console, tagged with the child
+    /// PID so a multi-tab app can route it to the correct tab's pane.
+    Data { pid: u32, bytes: Vec<u8> },
     /// The child process exited and the output pipe reached EOF.
-    Exited,
+    Exited { pid: u32 },
 }
 
 /// `HWND` wraps a raw pointer, which Rust's `Send` rules reject for moving
@@ -270,10 +274,11 @@ impl Pty {
                         None,
                     );
                     match read_result {
-                        // Data received: forward it and poke the UI.
+                        // Data received: forward it (tagged with the child PID)
+                        // and poke the UI.
                         Ok(()) if n > 0 => {
                             let chunk = buf[..n as usize].to_vec();
-                            if tx.send(PtyEvent::Data(chunk)).is_err() {
+                            if tx.send(PtyEvent::Data { pid, bytes: chunk }).is_err() {
                                 break; // receiver gone
                             }
                             let _ =
@@ -284,7 +289,7 @@ impl Pty {
                         _ => break,
                     }
                 }
-                let _ = tx.send(PtyEvent::Exited);
+                let _ = tx.send(PtyEvent::Exited { pid });
                 let _ = PostMessageW(Some(hwnd.get()), WM_APP_PTY_EXITED, WPARAM(0), LPARAM(0));
             });
 
@@ -445,17 +450,17 @@ mod tests {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while out.find("hello-from-pty").is_none() && std::time::Instant::now() < deadline {
             match rx.recv_timeout(std::time::Duration::from_millis(200)) {
-                Ok(PtyEvent::Data(b)) => {
+                Ok(PtyEvent::Data { bytes, .. }) => {
                     // ConPTY sessions are VT-enabled, so cmd.exe opens with a
                     // cursor-position query (ESC[6n) and blocks until answered.
                     // The emulation layer (Task 15) answers these; this test
                     // drives the Pty raw, so reply with the starting position.
-                    if b.windows(4).any(|w| w == b"\x1b[6n") {
+                    if bytes.windows(4).any(|w| w == b"\x1b[6n") {
                         pty.write(b"\x1b[1;1R").ok();
                     }
-                    out.push_str(&String::from_utf8_lossy(&b));
+                    out.push_str(&String::from_utf8_lossy(&bytes));
                 }
-                Ok(PtyEvent::Exited) => break,
+                Ok(PtyEvent::Exited { .. }) => break,
                 Err(_) => {}
             }
         }

@@ -27,8 +27,9 @@ use windows::core::Interface;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateDevice, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Bitmap1,
-    ID2D1Device, ID2D1DeviceContext, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1CreateDevice, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
+    D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Image,
+    ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::{
@@ -50,6 +51,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
 use crate::config::model::{Background, Rgb, Theme};
+use crate::tabs::bar::TabBarCell;
 use crate::terminal::background::BackgroundLayer;
 use crate::terminal::font::FontEngine;
 
@@ -243,6 +245,7 @@ impl Renderer {
         &mut self,
         content: RenderableContent<'_>,
         cells: (usize, usize),
+        terminal_rect: (f32, f32, f32, f32),
     ) -> io::Result<()> {
         let (_, rows) = cells;
 
@@ -262,6 +265,23 @@ impl Renderer {
         unsafe { self.render_target.BeginDraw() };
         unsafe { self.render_target.Clear(Some(&transparent)) };
         self.background.draw(&self.d2d_ctx, self.size);
+
+        // Clip the terminal text to the terminal rect and translate the render
+        // target by its origin, so `draw_run`/`draw_cursor`'s absolute
+        // `(col * cell_width, line * cell_height)` math lands inside the
+        // terminal area. The background above already painted the full client,
+        // so the strip the tab bar occupies keeps its (background) fill; the
+        // tab bar itself is drawn by `draw_tab_bar` after this method.
+        let (rx, ry, rw, rh) = terminal_rect;
+        let clip = D2D_RECT_F { left: rx, top: ry, right: rx + rw, bottom: ry + rh };
+        unsafe {
+            self.render_target
+                .PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        }
+        unsafe {
+            self.render_target
+                .SetTransform(&windows_numerics::Matrix3x2::translation(rx, ry));
+        }
 
         // Split the content: the grid iterator is consumed by run collection,
         // while colors, the cursor, the selection and the display offset are
@@ -296,8 +316,107 @@ impl Renderer {
             rows,
         )?;
 
+        // Restore the transform (so the next frame's drawing starts identity)
+        // and pop the clip before EndDraw.
+        unsafe {
+            self.render_target.SetTransform(&windows_numerics::Matrix3x2::identity());
+        }
+        unsafe {
+            self.render_target.PopAxisAlignedClip();
+        }
+
         let _ = unsafe { self.render_target.EndDraw(None, None) };
         // Release the D2D reference to the swap-chain buffer before it flips.
+        unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
+        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+
+        Ok(())
+    }
+
+    /// Draw the tab bar into the swap chain (absolute client coordinates).
+    ///
+    /// Called AFTER [`Self::render`] in `WM_PAINT`: the terminal text was
+    /// clipped to the terminal rect, and this fills the dock-edge strip with
+    /// the tab-bar background and paints each tab's cell (active/inactive fill,
+    /// title, close "×"). The swap-chain buffer remains full-client.
+    pub fn draw_tab_bar(
+        &mut self,
+        rect: (f32, f32, f32, f32),
+        theme: &Theme,
+        cells: &[TabBarCell],
+    ) -> io::Result<()> {
+        let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
+        let surface: IDXGISurface =
+            unsafe { swap_chain.GetBuffer::<IDXGISurface>(0) }.map_err(to_io)?;
+        let bitmap: ID2D1Bitmap1 =
+            unsafe { self.d2d_ctx.CreateBitmapFromDxgiSurface(&surface, None) }.map_err(to_io)?;
+        unsafe { self.d2d_ctx.SetTarget(&bitmap) };
+        unsafe { self.render_target.BeginDraw() };
+
+        // The whole bar strip: the inactive background tiles empty cells too.
+        let (bx, by, bw, bh) = rect;
+        let bar_brush: ID2D1SolidColorBrush = unsafe {
+            self.render_target
+                .CreateSolidColorBrush(&color_f(theme.tab_bar.inactive_bg, 1.0), None)
+        }
+        .map_err(to_io)?;
+        let bar_rect = D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+        unsafe { self.render_target.FillRectangle(&bar_rect, &bar_brush) };
+
+        for cell in cells {
+            let (cx, cy, cw, ch) = cell.rect;
+            let bg = if cell.active { theme.tab_bar.active_bg } else { theme.tab_bar.inactive_bg };
+            let fg = if cell.active { theme.tab_bar.active_fg } else { theme.tab_bar.inactive_fg };
+
+            // Cell fill.
+            let fill_brush: ID2D1SolidColorBrush = unsafe {
+                self.render_target.CreateSolidColorBrush(&color_f(bg, 1.0), None)
+            }
+            .map_err(to_io)?;
+            let cell_rect = D2D_RECT_F { left: cx, top: cy, right: cx + cw, bottom: cy + ch };
+            unsafe { self.render_target.FillRectangle(&cell_rect, &fill_brush) };
+
+            let fg_brush: ID2D1SolidColorBrush = unsafe {
+                self.render_target.CreateSolidColorBrush(&color_f(fg, 1.0), None)
+            }
+            .map_err(to_io)?;
+
+            // Title text, left-aligned with a small pad.
+            if !cell.title.is_empty() {
+                let text: Vec<u16> = cell.title.encode_utf16().collect();
+                let layout: IDWriteTextLayout = unsafe {
+                    self.font.factory.CreateTextLayout(&text, &self.font.text_format, cw, ch)
+                }
+                .map_err(to_io)?;
+                unsafe {
+                    self.render_target.DrawTextLayout(
+                        windows_numerics::Vector2 { X: cx + 4.0, Y: cy },
+                        &layout,
+                        &fg_brush,
+                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    );
+                }
+            }
+
+            // Close "×" at the cell's top-right corner.
+            let close_text: Vec<u16> = "×".encode_utf16().collect();
+            let close_layout: IDWriteTextLayout = unsafe {
+                self.font
+                    .factory
+                    .CreateTextLayout(&close_text, &self.font.text_format, 14.0, ch)
+            }
+            .map_err(to_io)?;
+            unsafe {
+                self.render_target.DrawTextLayout(
+                    windows_numerics::Vector2 { X: cx + cw - 14.0, Y: cy },
+                    &close_layout,
+                    &fg_brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+        }
+
+        let _ = unsafe { self.render_target.EndDraw(None, None) };
         unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
         let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
 

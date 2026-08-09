@@ -230,6 +230,15 @@ fn app_action(vk: u16, ctrl: bool, shift: bool) -> Option<AppAction> {
             0x2D => Some(AppAction::Paste), // Shift+Insert
             _ => None,
         },
+        // Plain Ctrl zoom bindings. 0xBB is '=' / '+' and 0xBD is '-'; neither
+        // is a letter, so they cannot collide with the Ctrl+letter control-byte
+        // path (ctrl_passthrough returns None for them), and Ctrl+Shift+- (0xBD
+        // with shift) still falls through to Ctrl+_ → US (0x1f).
+        (true, false) => match vk {
+            0xBB => Some(AppAction::ZoomIn),  // Ctrl+=  (Ctrl++ on US layout)
+            0xBD => Some(AppAction::ZoomOut), // Ctrl+-
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -307,6 +316,16 @@ mod tests {
         assert_eq!(map_key('A' as u16, false, false, false, true), KeyAction::PassThrough(b"a".to_vec()));
         // Shift+PgUp / Shift+PgDn = 滚动(不产生 AppAction,由 scroll 单独处理,这里返回 Ignore)
         assert_eq!(map_key(0x21, false, true, false, true), KeyAction::Ignore); // Shift+PgUp 交给滚动逻辑
+    }
+
+    #[test]
+    fn ctrl_zoom_bindings() {
+        // Ctrl+= → ZoomIn (0xBB is '=' on the US layout).
+        assert_eq!(map_key(0xBB, true, false, false, true), KeyAction::App(AppAction::ZoomIn));
+        // Ctrl+- → ZoomOut (0xBD is '-').
+        assert_eq!(map_key(0xBD, true, false, false, true), KeyAction::App(AppAction::ZoomOut));
+        // Ctrl+Shift+- must stay the Ctrl+_ → US control byte, not ZoomOut.
+        assert_eq!(map_key(0xBD, true, true, false, true), KeyAction::PassThrough(vec![0x1f]));
     }
 
     #[test]
