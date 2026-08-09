@@ -222,16 +222,25 @@ impl Renderer {
         unsafe { self.render_target.Clear(Some(&bg)) };
 
         // Split the content: the grid iterator is consumed by run collection,
-        // while colors and cursor are read after it.
-        let RenderableContent { display_iter, cursor, colors, .. } = content;
+        // while colors, the cursor and the display offset are read after it.
+        // `display_offset` is required to map the grid-absolute lines the
+        // iterator yields (and the cursor's line) onto visible screen rows.
+        let RenderableContent { display_iter, cursor, colors, display_offset, .. } = content;
 
-        let lines = collect_all_runs(display_iter, rows);
+        let lines = collect_all_runs(display_iter, rows, display_offset);
         for line in &lines {
             for run in line {
                 draw_run(&self.render_target, &self.font, &self.theme, colors, run)?;
             }
         }
-        draw_cursor(&self.render_target, &cursor, &self.font.metrics, &self.theme)?;
+        draw_cursor(
+            &self.render_target,
+            &cursor,
+            &self.font.metrics,
+            &self.theme,
+            display_offset,
+            rows,
+        )?;
 
         let _ = unsafe { self.render_target.EndDraw(None, None) };
         // Release the D2D reference to the swap-chain buffer before it flips.
@@ -285,20 +294,39 @@ fn client_size(hwnd: HWND) -> io::Result<(u32, u32)> {
     Ok(((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
 }
 
+/// Map a grid-absolute line (as yielded by `display_iter`, or as stored in
+/// `RenderableCursor::point.line`) to its visible screen row.
+///
+/// Scrolling the viewport up by `display_offset` shifts the content up by that
+/// many rows, so an absolute line `L` is displayed at screen row
+/// `L + display_offset`. This follows `Grid::display_iter`, which starts at
+/// `Line(-display_offset - 1)` and advances before yielding — i.e. the first
+/// yielded line is `-display_offset`, and adding `display_offset` maps every
+/// yielded line into `0..screen_lines`. The same space is used by
+/// `RenderableCursor::point.line` (`Storage::compute_index` constrains it to
+/// `0..screen_lines` for the live screen), so the cursor maps identically and
+/// only needs clipping when the scrollback has pushed it off the viewport.
+#[inline]
+fn visible_row(line: i32, display_offset: usize) -> i32 {
+    line + display_offset as i32
+}
+
 /// Aggregate every line's cells into runs, one bucket per visible row.
 ///
 /// `iter` is the pane's display iterator; it is consumed once here (the caller
 /// cannot re-iterate per line), so runs are bucketed per line in a single pass.
-fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize) -> Vec<Vec<Run>> {
+/// `display_offset` maps the grid-absolute lines the iterator yields onto
+/// screen rows (see [`visible_row`]); lines outside `0..rows` are skipped.
+fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize, display_offset: usize) -> Vec<Vec<Run>> {
     let mut lines: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
     let mut current: Option<Run> = None;
 
     for idx in iter {
-        let line = idx.point.line.0;
-        if line < 0 || line as usize >= rows {
+        let row = visible_row(idx.point.line.0, display_offset);
+        if row < 0 || row as usize >= rows {
             continue;
         }
-        let line = line as usize;
+        let row = row as usize;
         let col = idx.point.column.0;
         let cell = &idx.cell;
         // Wide-char spacers follow their wide glyph and carry no ink.
@@ -312,7 +340,7 @@ fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize) -> Vec<Vec<Run>> 
         };
 
         if let Some(run) = current.as_mut() {
-            if run.line == line && run.key == key && run.start_col + run.cols == col {
+            if run.line == row && run.key == key && run.start_col + run.cols == col {
                 run.text.push(cell.c);
                 run.cols += 1;
                 continue;
@@ -321,7 +349,7 @@ fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize) -> Vec<Vec<Run>> 
             lines[finished.line].push(finished);
         }
         current = Some(Run {
-            line,
+            line: row,
             start_col: col,
             cols: 1,
             text: String::from(cell.c),
@@ -399,20 +427,26 @@ fn draw_run(
 }
 
 /// Draw the terminal cursor at its grid point.
+///
+/// `display_offset` maps the cursor's grid-absolute line onto its visible
+/// screen row (see [`visible_row`]); the cursor is clipped when the scrollback
+/// has pushed it off the viewport (`row` outside `0..rows`).
 fn draw_cursor(
     rt: &ID2D1RenderTarget,
     cursor: &RenderableCursor,
     metrics: &crate::terminal::font::TextMetrics,
     theme: &Theme,
+    display_offset: usize,
+    rows: usize,
 ) -> io::Result<()> {
     if cursor.shape == CursorShape::Hidden {
         return Ok(());
     }
-    let line = cursor.point.line.0;
-    if line < 0 {
+    let row = visible_row(cursor.point.line.0, display_offset);
+    if row < 0 || row as usize >= rows {
         return Ok(());
     }
-    let line = line as usize;
+    let line = row as usize;
     let col = cursor.point.column.0;
     let x = col as f32 * metrics.cell_width;
     let y = line as f32 * metrics.cell_height;
@@ -557,6 +591,7 @@ fn to_io(e: windows::core::Error) -> io::Error {
 mod tests {
     use super::*;
     use alacritty_terminal::vte::ansi::Rgb as AnsiRgb;
+    use crate::terminal::emulation::TerminalPane;
 
     #[test]
     fn xterm_256_cube_corners() {
@@ -597,6 +632,73 @@ mod tests {
         assert_eq!(
             resolve_color(Color::Indexed(231), &palette, &theme),
             Rgb::new(255, 255, 255)
+        );
+    }
+
+    #[test]
+    fn visible_row_maps_scrollback_into_viewport() {
+        // The display iterator yields grid-absolute lines starting at
+        // -display_offset, so screen row = line + display_offset.
+        assert_eq!(visible_row(-3, 3), 0);
+        assert_eq!(visible_row(-2, 3), 1);
+        assert_eq!(visible_row(0, 3), 3);
+        assert_eq!(visible_row(1, 3), 4);
+        // Without scroll a history line maps off-screen and is clipped.
+        assert_eq!(visible_row(-1, 0), -1);
+    }
+
+    #[test]
+    fn collect_all_runs_honors_display_offset() {
+        // 4 visible rows, 100 lines of scrollback.
+        let mut pane = TerminalPane::new(20, 4, 100);
+        // Feed 8 CRLF-terminated lines; the cursor is left on a fresh empty
+        // line, so the buffer holds 9 rows: "row00".."row07" plus one empty
+        // bottom row (history_size = 9 - 4 = 5).
+        for i in 0..8 {
+            pane.feed(format!("row{i:02}\r\n").as_bytes());
+        }
+
+        // Scroll all the way to the top of history; the offset clamps to 5.
+        pane.scroll_display(1000);
+        let content = pane.content();
+        assert_eq!(content.display_offset, 5);
+
+        // The top of history shows the oldest four fed lines in order, one per
+        // visible row — they must not be dropped or shifted to the top rows.
+        let RenderableContent { display_iter, .. } = content;
+        let lines = collect_all_runs(display_iter, 4, 5);
+        assert_eq!(lines.len(), 4);
+        let row_text = |row: usize| -> String {
+            lines[row].iter().map(|run| run.text.clone()).collect::<String>()
+        };
+        assert_eq!(row_text(0).trim_end(), "row00");
+        assert_eq!(row_text(1).trim_end(), "row01");
+        assert_eq!(row_text(2).trim_end(), "row02");
+        assert_eq!(row_text(3).trim_end(), "row03");
+    }
+
+    #[test]
+    fn cursor_row_mapping_is_consistent_with_runs() {
+        let mut pane = TerminalPane::new(20, 4, 100);
+        for i in 0..8 {
+            pane.feed(format!("row{i:02}\r\n").as_bytes());
+        }
+
+        // At the bottom (offset 0) the cursor sits on the empty bottom row
+        // (screen row 3), matching where the grid's bottom visible line lives.
+        let content = pane.content();
+        assert_eq!(content.display_offset, 0);
+        let cursor_row = visible_row(content.cursor.point.line.0, content.display_offset);
+        assert_eq!(cursor_row, 3);
+
+        // Once scrolled to the top, the cursor (on the newest row) is pushed
+        // off the viewport and must be clipped by `draw_cursor`.
+        pane.scroll_display(1000);
+        let content = pane.content();
+        let cursor_row = visible_row(content.cursor.point.line.0, content.display_offset);
+        assert!(
+            cursor_row < 0 || cursor_row as usize >= 4,
+            "cursor must be clipped off-screen, got row {cursor_row}"
         );
     }
 }
