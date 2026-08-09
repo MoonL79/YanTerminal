@@ -59,6 +59,11 @@ YanTerminal 是一根"永远在后台待命"的终端:
 ```toml
 # 配置示例(所有键均可省略;省略时使用默认值)
 
+# 顶层键必须先于任何 [表] 声明(TOML 中表头之后无法回到根级,
+# 写在 [font] 之后的键会变成 font.xxx 而被静默忽略)
+tab_dock = "bottom"             # 默认 "bottom";取值 top | bottom | left | right
+# scrollback = 10000            # 默认 10000;每个标签页的滚动回看行数
+
 [shell]
 command = "pwsh.exe"            # 默认 "cmd";shell 可执行文件名或完整路径
 args = ["-NoLogo"]              # 默认 [] ;附加命令行参数
@@ -108,9 +113,6 @@ name = "yakuake"                # 默认 "yakuake";内置 yakuake / xterm,或任
 family = "Cascadia Mono"        # 默认 "Consolas"
 size = 13.0                     # 默认 12.0(磅)
 weight = 400                    # 默认 400;常规 400,粗体 700
-
-tab_dock = "bottom"             # 默认 "bottom";取值 top | bottom | left | right
-# scrollback = 10000            # 默认 10000;每个标签页的滚动回看行数
 ```
 
 关于 **`background.opacity`**:它是**统一**的透明度——同一个 alpha 同时作用于背景色与背景图片(不叠加两层 alpha),文字与光标始终完全不透明。因此把 opacity 设成 `90`,背景图片和纯色背景会一起变透明,不会出现"图片叠在透明色上"的双重叠加。
@@ -197,7 +199,7 @@ YanTerminal 会自动读取 Windows Terminal 的 `settings.json` 作为兜底(�
 6. **`default_screen` 编号依赖枚举顺序**:`default_screen = N` 按 `EnumDisplayMonitors` 的枚举顺序取屏幕,该顺序 Windows 未定义,可能与系统设置里的"屏幕 N"编号不一致。
 7. **显示器热插拔**:使用中的显示器被拔出后,缓存的显示器句柄失效,回退到硬编码 `(0,0,1920,1080)`,窗口可能出现在错误位置;重新插回 / 重启后恢复。
 8. **Windows Terminal 导入"全有或全无"**:settings.json 中只要**任一** scheme/profile 缺 `name` 或颜色值非法,整个导入会返回 `None`,字体/透明度兜底也随之失效。
-9. **透明度 >100 静默钳制**:`background.opacity` 超过 100 不会报错,而是被钳到 100(完全不透明)。
+9. **透明度 >100 静默钳制**:`background.opacity` 在 101–255 之间时不会报错,alpha 会被钳到 1.0(完全不透明);但**超过 255**(如 300)会导致整个 `ConfigFile` 反序列化失败,`config.toml` 里的其它配置一并回退到默认值(启动时 stderr 会打印 `config.toml field error`)。
 10. **光标为实心方块**:块状光标直接覆盖在字形上,而非反色显示(未使用 `cursor_text` 做反色)。
 11. **宽字符(CJK)选区边缘**:选区边界落在宽字符与其占位格之间时,占位格只有半格被高亮(纯视觉子像素级瑕疵)。
 12. **标签标题短暂回退**:shell 用 OSC 清空标题后,到下一次标题轮询(500ms 节流)之前,标签栏会短暂显示进程名。
