@@ -65,9 +65,34 @@ impl MouseState {
         }
         let (orow, ocol) = self.cell_at(self.origin, &self.metrics);
         let (crow, ccol) = self.cell_at(self.current, &self.metrics);
+        // Clamp the column to cols-1: when the client width is not an exact
+        // multiple of cell_width, the strip right of the last cell maps to
+        // col == cols, and `row*cols + cols` would alias into the next row's
+        // col 0 (an extra cell selected/highlighted/copied).
+        let ocol = ocol.min(cols - 1);
+        let ccol = ccol.min(cols - 1);
         let start = orow * cols + ocol;
         let end = crow * cols + ccol;
         Some((start.min(end), start.max(end)))
+    }
+
+    /// Whether the left-button press+release was a real drag rather than a
+    /// plain click.
+    ///
+    /// A plain click — pointer never moved (`origin == current`) and the range
+    /// collapses to a single cell — must NOT copy to the clipboard. A drag is
+    /// any physical pointer movement while pressed (`origin != current`), even
+    /// if both pixels fall in the same cell, or a range spanning more than one
+    /// cell. This matches the plan's Step-4 smoke ("拖选文本 → 松开自动复制")
+    /// and Yakuake's click-does-not-copy behavior.
+    pub fn is_drag(&self, cols: usize) -> bool {
+        if self.origin != self.current {
+            return true;
+        }
+        match self.selection_range(cols) {
+            Some((start, end)) => start != end,
+            None => false,
+        }
     }
 }
 
@@ -113,6 +138,60 @@ mod tests {
             metrics: m,
         };
         assert_eq!(s.selection_range(20), Some((42, 42)));
+    }
+
+    #[test]
+    fn selection_range_clamps_column_to_cols_minus_1() {
+        let m = metrics();
+        // cols = 3; origin (0,0) → cell (0,0); current (31,0) → raw cell (0,3).
+        // Col 3 aliases into row 1's col 0 (0*3+3 == 1*3+0), so the right-hand
+        // strip (client width not an exact multiple of cell_width) must clamp
+        // the column to cols-1. Without the clamp this is Some((0, 3)).
+        let s = MouseState {
+            selecting: false,
+            origin: (0.0, 0.0),
+            current: (31.0, 0.0),
+            metrics: m,
+        };
+        assert_eq!(s.selection_range(3), Some((0, 2)));
+    }
+
+    #[test]
+    fn is_drag_click_vs_drag() {
+        let m = metrics();
+        // Plain click: pixel-identical origin/current, single cell → NOT a drag.
+        let click = MouseState {
+            selecting: false,
+            origin: (5.0, 5.0),
+            current: (5.0, 5.0),
+            metrics: m,
+        };
+        assert!(!click.is_drag(20));
+        // Pointer moved while pressed, still within the same cell → a drag.
+        // The contract copies on any physical movement (origin != current).
+        let micro = MouseState {
+            selecting: false,
+            origin: (5.0, 5.0),
+            current: (6.0, 5.0),
+            metrics: m,
+        };
+        assert!(micro.is_drag(20));
+        // Pointer moved across cells → a drag.
+        let drag = MouseState {
+            selecting: false,
+            origin: (0.0, 0.0),
+            current: (100.0, 100.0),
+            metrics: m,
+        };
+        assert!(drag.is_drag(20));
+        // Degenerate metrics with no movement → not a drag.
+        let bad = MouseState {
+            selecting: false,
+            origin: (0.0, 0.0),
+            current: (0.0, 0.0),
+            metrics: TextMetrics { cell_width: 0.0, cell_height: 16.0, baseline: 12.0 },
+        };
+        assert!(!bad.is_drag(20));
     }
 
     #[test]

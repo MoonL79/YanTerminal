@@ -11,7 +11,9 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, SetWindowPos,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR,
@@ -196,29 +198,43 @@ pub unsafe extern "system" fn wndproc(
                     return LRESULT(0);
                 }
                 // Left-button release: finalize the selection (the pointer may
-                // have moved since the last MOUSEMOVE), then copy the selected
-                // text to the clipboard. The selection stays visible.
+                // have moved since the last MOUSEMOVE). Only a real drag — the
+                // pointer physically moved while pressed, or the range spans
+                // more than one cell — copies the selected text; a plain click
+                // clears the selection without touching the clipboard (an
+                // accidental click-to-focus must not clobber it, R10). The
+                // selection stays visible after a drag.
                 WM_LBUTTONUP => {
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
                     app.mouse.current = (x, y);
-                    if let Some(renderer) = app.renderer.as_ref() {
-                        let cols =
-                            grid_cells(app.client_width, app.client_height, &renderer.metrics()).0;
-                        if let Some((start, end)) = app.mouse.selection_range(cols) {
+                    let cols = app
+                        .renderer
+                        .as_ref()
+                        .map(|r| grid_cells(app.client_width, app.client_height, &r.metrics()).0);
+                    if let Some(cols) = cols {
+                        if app.mouse.is_drag(cols) {
+                            if let Some((start, end)) = app.mouse.selection_range(cols) {
+                                if let Some(pane) = app.pane.as_mut() {
+                                    pane.set_selection_linear(start, end, cols);
+                                }
+                            }
+                            if let Some(pane) = app.pane.as_ref() {
+                                if let Some(text) = pane.selection_to_string() {
+                                    if !text.is_empty() {
+                                        copy_to_clipboard(hwnd, &text);
+                                    }
+                                }
+                            }
+                        } else {
+                            // Plain click: no copy, and don't leave a stale
+                            // one-cell highlight behind.
                             if let Some(pane) = app.pane.as_mut() {
-                                pane.set_selection_linear(start, end, cols);
+                                pane.clear_selection();
                             }
                         }
                     }
                     app.mouse.selecting = false;
-                    if let Some(pane) = app.pane.as_ref() {
-                        if let Some(text) = pane.selection_to_string() {
-                            if !text.is_empty() {
-                                copy_to_clipboard(hwnd, &text);
-                            }
-                        }
-                    }
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     return LRESULT(0);
                 }
@@ -235,7 +251,12 @@ pub unsafe extern "system" fn wndproc(
                 // display 3 lines per wheel notch.
                 WM_MOUSEWHEEL => {
                     let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
-                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    // WM_MOUSEWHEEL is delivered to the window under the cursor
+                    // regardless of focus, so GetKeyState (thread message-queue
+                    // keyboard state) may not have seen the Ctrl press — focus
+                    // on expand is deferred to Task 15 (R10). GetAsyncKeyState
+                    // reads the physical key state, focus-independent.
+                    let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
                     if ctrl {
                         if delta > 0 {
                             app.zoom_in();
