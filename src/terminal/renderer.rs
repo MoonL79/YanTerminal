@@ -445,6 +445,117 @@ impl Renderer {
         Ok(())
     }
 
+    /// Draw the settings panel over the full client area. Called between
+    /// [`Self::begin_frame`] and [`Self::end_frame`] INSTEAD of the terminal +
+    /// tab bar while the panel is open.
+    pub fn draw_settings(
+        &mut self,
+        panel: &crate::settings::SettingsPanel,
+        client_w: f32,
+        client_h: f32,
+    ) -> io::Result<()> {
+        if !self.frame_begun {
+            return Ok(());
+        }
+        use crate::settings::{
+            header_tab_rects, row_rect, value_display, CATEGORIES, SETTINGS_FOOTER_H,
+            SETTINGS_HEADER_H, SETTINGS_PAD, SETTINGS_ROW_H,
+        };
+        let theme = &self.theme;
+        let ft = &self.font;
+        let rt = &self.render_target;
+
+        // Panel body: a darker shade of the theme background.
+        let body_brush: ID2D1SolidColorBrush =
+            unsafe { rt.CreateSolidColorBrush(&color_f(darken(theme.background), 1.0), None) }
+                .map_err(to_io)?;
+        let body = D2D_RECT_F { left: 0.0, top: 0.0, right: client_w, bottom: client_h };
+        unsafe { rt.FillRectangle(&body, &body_brush) };
+
+        // Header strip.
+        let head_brush: ID2D1SolidColorBrush =
+            unsafe { rt.CreateSolidColorBrush(&color_f(theme.tab_bar.inactive_bg, 1.0), None) }
+                .map_err(to_io)?;
+        let head = D2D_RECT_F {
+            left: 0.0,
+            top: 0.0,
+            right: client_w,
+            bottom: SETTINGS_HEADER_H,
+        };
+        unsafe { rt.FillRectangle(&head, &head_brush) };
+
+        // Title.
+        draw_text(rt, ft, "设置", SETTINGS_PAD, 4.0, 64.0, SETTINGS_HEADER_H - 8.0, theme.tab_bar.active_fg)?;
+
+        // Category tabs.
+        let tabs = header_tab_rects(client_w);
+        for (i, (label, cat)) in CATEGORIES.iter().enumerate() {
+            let (tx, ty, tw, th) = tabs[i];
+            let active = *cat == panel.category();
+            let fill = if active { theme.tab_bar.active_bg } else { theme.tab_bar.inactive_bg };
+            let text = if active { theme.tab_bar.active_fg } else { theme.tab_bar.inactive_fg };
+            let tab_brush: ID2D1SolidColorBrush =
+                unsafe { rt.CreateSolidColorBrush(&color_f(fill, 1.0), None) }.map_err(to_io)?;
+            let r = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
+            unsafe { rt.FillRectangle(&r, &tab_brush) };
+            draw_text(rt, ft, label, tx + SETTINGS_PAD, ty + 4.0, tw - 2.0 * SETTINGS_PAD, th - 8.0, text)?;
+        }
+
+        // Rows.
+        let fields = panel.fields();
+        let scroll = panel.scroll();
+        let editing = panel.editing();
+        let capture = panel.capture();
+        let visible = ((client_h - SETTINGS_HEADER_H - SETTINGS_FOOTER_H) / SETTINGS_ROW_H) as usize;
+        for (i, field) in fields.iter().enumerate().skip(scroll).take(visible.max(1)) {
+            let (rx, ry, rw, rh) = row_rect(i, scroll, client_w);
+            let focused = i == panel.focus();
+            if focused {
+                let sel_brush: ID2D1SolidColorBrush =
+                    unsafe { rt.CreateSolidColorBrush(&color_f(theme.selection_bg, 1.0), None) }
+                        .map_err(to_io)?;
+                let r = D2D_RECT_F { left: rx, top: ry, right: rx + rw, bottom: ry + rh };
+                unsafe { rt.FillRectangle(&r, &sel_brush) };
+            }
+            let label_color = if focused { theme.selection_fg } else { theme.foreground };
+            draw_text(rt, ft, &field.label, rx + SETTINGS_PAD, ry + 4.0, rw * 0.5, rh - 8.0, label_color)?;
+
+            // Right side: the current value, the edit buffer, or the capture prompt.
+            let value_x = rx + rw * 0.5;
+            let value_w = rw * 0.5 - SETTINGS_PAD;
+            if capture == Some(i) {
+                draw_text(rt, ft, "按下组合键…", value_x, ry + 4.0, value_w, rh - 8.0, theme.tab_bar.active_fg)?;
+            } else if let Some((er, buf)) = editing {
+                if er == i {
+                    draw_text(rt, ft, &format!("{buf}▏"), value_x, ry + 4.0, value_w, rh - 8.0, theme.selection_fg)?;
+                    continue;
+                }
+            }
+            let mut text = value_display(&field.value, &field.kind);
+            if field.restart {
+                text.push_str(" (重启后生效)");
+            }
+            draw_text(rt, ft, &text, value_x, ry + 4.0, value_w, rh - 8.0, label_color)?;
+        }
+
+        // Footer: error line + Save / Cancel buttons.
+        if let Some(err) = panel.error() {
+            draw_text(rt, ft, err, SETTINGS_PAD, client_h - SETTINGS_FOOTER_H + 4.0, client_w * 0.6, SETTINGS_FOOTER_H - 8.0, Rgb::new(0xff, 0x55, 0x55))?;
+        }
+        let (cancel_rect, save_rect) = crate::settings::footer_rects(client_w, client_h);
+        for (label, rect) in [("取消", cancel_rect), ("保存", save_rect)] {
+            let fill = if label == "保存" { theme.tab_bar.active_bg } else { theme.tab_bar.inactive_fg };
+            let (bx, by, bw, bh) = rect;
+            let btn_brush: ID2D1SolidColorBrush =
+                unsafe { rt.CreateSolidColorBrush(&color_f(fill, 1.0), None) }.map_err(to_io)?;
+            let r = D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+            unsafe { rt.FillRectangle(&r, &btn_brush) };
+            draw_text(rt, ft, label, bx + SETTINGS_PAD, by + 4.0, bw - 2.0 * SETTINGS_PAD, bh - 8.0, theme.foreground)?;
+        }
+
+        Ok(())
+    }
+
     /// End a frame begun with [`Self::begin_frame`]: end the D2D drawing
     /// batch, release the swap-chain buffer reference, and present. The target
     /// is released BEFORE the present so the back buffer can flip.
@@ -853,6 +964,42 @@ fn color_f(c: Rgb, a: f32) -> D2D1_COLOR_F {
         b: c.b as f32 / 255.0,
         a,
     }
+}
+
+/// Draw a single-line text at `(x, y)` sized `(w, h)` in `color`.
+fn draw_text(
+    rt: &ID2D1RenderTarget,
+    font: &FontEngine,
+    text: &str,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    color: Rgb,
+) -> io::Result<()> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let layout: IDWriteTextLayout =
+        unsafe { font.factory.CreateTextLayout(&wide, &font.text_format, w.max(1.0), h.max(1.0)) }
+            .map_err(to_io)?;
+    let brush: ID2D1SolidColorBrush =
+        unsafe { rt.CreateSolidColorBrush(&color_f(color, 1.0), None) }.map_err(to_io)?;
+    unsafe {
+        rt.DrawTextLayout(
+            windows_numerics::Vector2 { X: x, Y: y },
+            &layout,
+            &brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+        );
+    }
+    Ok(())
+}
+
+/// A panel background tone: a fixed fraction of the theme background.
+fn darken(c: Rgb) -> Rgb {
+    Rgb::new((c.r as f32 * 0.4) as u8, (c.g as f32 * 0.4) as u8, (c.b as f32 * 0.4) as u8)
 }
 
 /// Map a windows-rs error to `io::Error`, keeping the full HRESULT as the

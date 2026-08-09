@@ -133,28 +133,42 @@ pub unsafe extern "system" fn wndproc(
                     if !hdc.is_invalid() {
                         let _ = EndPaint(hwnd, &ps);
                     }
+                    // The grid + tab-bar geometry is computed before the renderer
+                    // borrow below: `App::terminal_layout` / `App::terminal_cells`
+                    // take `&self` (a whole-struct borrow), which cannot overlap
+                    // the mutable `renderer` borrow they feed. Hoisting them here
+                    // (as the original WM_PAINT did) keeps the panel-open path a
+                    // pair of cheap pure computations whose results go unused.
                     let (tab_rect, terminal_rect) = app.terminal_layout();
                     let cells = app.terminal_cells();
                     if let Some(renderer) = app.renderer.as_mut() {
                         let _ = renderer.begin_frame();
-                        match app.manager.active_pane() {
-                            Some(pane) => {
-                                let _ = renderer.render_terminal(pane.content(), cells, terminal_rect);
+                        if app.settings.is_open() {
+                            let _ = renderer.draw_settings(
+                                &app.settings,
+                                app.client_width as f32,
+                                app.client_height as f32,
+                            );
+                        } else {
+                            match app.manager.active_pane() {
+                                Some(pane) => {
+                                    let _ = renderer.render_terminal(pane.content(), cells, terminal_rect);
+                                }
+                                None => {
+                                    let blank = TerminalPane::new(cells.0, cells.1, 0);
+                                    let _ = renderer.render_terminal(blank.content(), cells, terminal_rect);
+                                }
                             }
-                            None => {
-                                let blank = TerminalPane::new(cells.0, cells.1, 0);
-                                let _ = renderer.render_terminal(blank.content(), cells, terminal_rect);
-                            }
+                            let items = app.manager.tab_bar_items();
+                            let bar_cells = tab_cells(
+                                &items,
+                                app.manager.matrix.dock,
+                                app.manager.matrix.dims(),
+                                app.manager.matrix.fixed,
+                                tab_rect,
+                            );
+                            let _ = renderer.draw_tab_bar(tab_rect, &app.config.theme, &bar_cells);
                         }
-                        let items = app.manager.tab_bar_items();
-                        let bar_cells = tab_cells(
-                            &items,
-                            app.manager.matrix.dock,
-                            app.manager.matrix.dims(),
-                            app.manager.matrix.fixed,
-                            tab_rect,
-                        );
-                        let _ = renderer.draw_tab_bar(tab_rect, &app.config.theme, &bar_cells);
                         let _ = renderer.end_frame();
                     }
                     return LRESULT(0);
@@ -218,6 +232,17 @@ pub unsafe extern "system" fn wndproc(
                 // the close box, closes) the tab and starts a drag; a press in
                 // the terminal anchors the selection drag.
                 WM_LBUTTONDOWN => {
+                    if app.settings.is_open() {
+                        let x = (lparam.0 & 0xFFFF) as i32 as f32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                        match app.settings.handle_click(x, y, app.client_width as f32, app.client_height as f32) {
+                            crate::settings::PanelClick::Button(crate::settings::PanelButton::Save) => app.save_settings(),
+                            crate::settings::PanelClick::Button(crate::settings::PanelButton::Cancel) => app.settings.cancel(),
+                            _ => {}
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
                     let (tab_rect, terminal_rect) = app.terminal_layout();
@@ -277,6 +302,9 @@ pub unsafe extern "system" fn wndproc(
                 // Left-button drag: reorder a tab dragged across the bar, or
                 // extend the terminal selection.
                 WM_MOUSEMOVE => {
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
                     if let Some(drag) = app.tab_drag {
@@ -329,6 +357,9 @@ pub unsafe extern "system" fn wndproc(
                 // without touching the clipboard (an accidental click-to-focus
                 // must not clobber it).
                 WM_LBUTTONUP => {
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
                     if app.tab_drag.take().is_some() {
                         let _ = InvalidateRect(Some(hwnd), None, true);
                         return LRESULT(0);
@@ -380,6 +411,12 @@ pub unsafe extern "system" fn wndproc(
                 // Ctrl zooms the font, and plain wheel scrolls the display 3
                 // lines per notch.
                 WM_MOUSEWHEEL => {
+                    if app.settings.is_open() {
+                        let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
+                        app.settings.handle_wheel(delta.signum() as i32);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
                     let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
                     // WM_MOUSEWHEEL is delivered to the window under the cursor
                     // regardless of focus, so GetKeyState (thread message-queue
