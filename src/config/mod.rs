@@ -118,13 +118,21 @@ fn load_with_wt(toml: &str, wt: &Option<WtImport>) -> Config {
         opacity: root.get("background").and_then(|b| b.get("opacity")).is_some(),
     };
 
-    let file: ConfigFile = match root.clone().try_into() {
+    let mut file: ConfigFile = match root.clone().try_into() {
         Ok(c) => c,
         Err(e) => {
             log::warn!("config.toml field error: {}", e);
             ConfigFile::default()
         }
     };
+
+    // The documented schema puts the theme name under `[theme] name`, but
+    // `ConfigFile` deserializes a top-level `theme_name` field. Read it from
+    // the raw value so `[theme] name = "xterm"` (or any WT scheme name)
+    // actually selects the theme instead of being silently dropped.
+    if let Some(name) = root.get("theme").and_then(|t| t.get("name")).and_then(|v| v.as_str()) {
+        file.theme_name = name.to_string();
+    }
 
     let overrides = extract_theme_overrides(&root);
     assemble(file, wt, &presence, &overrides)
@@ -285,6 +293,14 @@ active_bg = "#123456"
         assert_eq!(cfg.theme.foreground, Rgb::new(0xff, 0xff, 0xff));
         assert_eq!(cfg.theme.normal[0], Rgb::new(0x01, 0x01, 0x01));
         assert_eq!(cfg.theme.tab_bar.active_bg, Rgb::new(0x12, 0x34, 0x56));
+    }
+
+    #[test]
+    fn theme_name_from_toml_is_honored() {
+        let cfg = crate::config::load_from_str("[theme]\nname = \"xterm\"\n");
+        assert_eq!(cfg.theme_name, "xterm");
+        // xterm default background, not default_dark's #1e1e1e.
+        assert_eq!(cfg.theme.background, Rgb::new(0x00, 0x00, 0x00));
     }
 
     #[test]
