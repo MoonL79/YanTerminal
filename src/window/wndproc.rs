@@ -582,6 +582,10 @@ fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
             // F12 arrives as WM_HOTKEY, never as a WM_KEYDOWN app action, so
             // this binding is unreachable in practice; nothing to do.
         }
+        AppAction::OpenSettings => {
+            // Bound to Ctrl+, by DEFAULT_COMBOS. The settings panel lands in
+            // Task 4; nothing to dispatch until then.
+        }
         AppAction::Quit => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0)) };
         }

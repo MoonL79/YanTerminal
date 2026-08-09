@@ -15,7 +15,12 @@
 //! function is the contract the tests exercise.
 
 pub mod keys;
+pub mod keymap;
 pub mod mouse;
+
+pub use keymap::{Combo, Keymap};
+
+use std::sync::LazyLock;
 
 /// A direction used for tab navigation / tab-matrix moves. Defined here so
 /// Task 9 (matrix) and Task 15 (manager) reuse it directly.
@@ -43,6 +48,8 @@ pub enum AppAction {
     ZoomIn,
     ZoomOut,
     ToggleFullHeight,
+    /// Ctrl+, — open the settings panel.
+    OpenSettings,
     None,
 }
 
@@ -58,6 +65,9 @@ pub enum KeyAction {
     Ignore,
 }
 
+/// The built-in default keymap, built once (not per keystroke).
+static DEFAULT_KEYMAP: LazyLock<Keymap> = LazyLock::new(Keymap::default);
+
 /// Map a virtual-key code + modifier state to a [`KeyAction`].
 ///
 /// Priority (Task 8 Step 3): strict `Ctrl+Shift` application bindings first,
@@ -70,9 +80,23 @@ pub enum KeyAction {
 /// default; full focus semantics are Task 13's job — while leaving the
 /// passthrough paths unchanged.
 pub fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool, focused: bool) -> KeyAction {
+    map_key_with(vk, ctrl, shift, alt, focused, &DEFAULT_KEYMAP)
+}
+
+/// Like [`map_key`], but resolved against an explicit [`Keymap`] (the window
+/// passes the one rebuilt from `config.keybindings`). The priority order and
+/// every passthrough branch are identical to [`map_key`].
+pub fn map_key_with(
+    vk: u16,
+    ctrl: bool,
+    shift: bool,
+    alt: bool,
+    focused: bool,
+    km: &Keymap,
+) -> KeyAction {
     // 1. Application bindings — only while the window is the keyboard target.
     if focused {
-        if let Some(action) = app_action(vk, ctrl, shift) {
+        if let Some(action) = km.lookup(vk, ctrl, shift, alt) {
             return KeyAction::App(action);
         }
     }
@@ -211,45 +235,6 @@ pub fn vt_sequence(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Vec<u8
     }
 
     None
-}
-
-/// Strict application bindings. `Ctrl+Shift` combos first (move-tab arrows,
-/// tab/window actions), then `Shift`-only navigation and paste. Returns `None`
-/// when the combination is not an app action.
-fn app_action(vk: u16, ctrl: bool, shift: bool) -> Option<AppAction> {
-    match (ctrl, shift) {
-        (true, true) => match vk {
-            0x54 => Some(AppAction::NewTab),           // Ctrl+Shift+T
-            0x57 => Some(AppAction::CloseTab),         // Ctrl+Shift+W
-            0x51 => Some(AppAction::Quit),             // Ctrl+Shift+Q
-            0x43 => Some(AppAction::Copy),             // Ctrl+Shift+C
-            0x56 => Some(AppAction::Paste),            // Ctrl+Shift+V
-            0x46 => Some(AppAction::ToggleFullHeight), // Ctrl+Shift+F
-            0x26 => Some(AppAction::MoveTab(MoveDir::Up)),
-            0x28 => Some(AppAction::MoveTab(MoveDir::Down)),
-            0x25 => Some(AppAction::MoveTab(MoveDir::Left)),
-            0x27 => Some(AppAction::MoveTab(MoveDir::Right)),
-            _ => None,
-        },
-        (false, true) => match vk {
-            0x26 => Some(AppAction::NavigateTab(MoveDir::Up)),
-            0x28 => Some(AppAction::NavigateTab(MoveDir::Down)),
-            0x25 => Some(AppAction::NavigateTab(MoveDir::Left)),
-            0x27 => Some(AppAction::NavigateTab(MoveDir::Right)),
-            0x2D => Some(AppAction::Paste), // Shift+Insert
-            _ => None,
-        },
-        // Plain Ctrl zoom bindings. 0xBB is '=' / '+' and 0xBD is '-'; neither
-        // is a letter, so they cannot collide with the Ctrl+letter control-byte
-        // path (ctrl_passthrough returns None for them), and Ctrl+Shift+- (0xBD
-        // with shift) still falls through to Ctrl+_ → US (0x1f).
-        (true, false) => match vk {
-            0xBB => Some(AppAction::ZoomIn),  // Ctrl+=  (Ctrl++ on US layout)
-            0xBD => Some(AppAction::ZoomOut), // Ctrl+-
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 /// Plain `Ctrl` combinations → the ASCII control byte a shell expects.
@@ -405,5 +390,23 @@ mod tests {
     #[test]
     fn alt_letter_prefixes_escape() {
         assert_eq!(map_key('B' as u16, false, false, true, true), KeyAction::PassThrough(b"\x1bb".to_vec()));
+    }
+
+    #[test]
+    fn map_key_with_honors_overridden_keymap() {
+        use crate::input::keymap::Keymap;
+        let mut over = std::collections::BTreeMap::new();
+        over.insert("new_tab".into(), "ctrl+shift+n".into());
+        let km = Keymap::from_named(&over).unwrap();
+        // New combo hits…
+        assert_eq!(
+            map_key_with('N' as u16, true, true, false, true, &km),
+            KeyAction::App(AppAction::NewTab)
+        );
+        // …and the old combo no longer does.
+        assert_eq!(
+            map_key_with('T' as u16, true, true, false, true, &km),
+            KeyAction::PassThrough(vec![0x14]) // ctrl+shift+t → falls through to control byte
+        );
     }
 }
