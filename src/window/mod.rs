@@ -5,6 +5,7 @@
 //! (Task 7) replaces the flat black `WM_PAINT` fill, and the dropdown / tab
 //! behavior drives this window.
 
+pub mod clipboard;
 pub mod drop_down;
 pub mod focus;
 pub mod hotkey;
@@ -30,7 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use self::drop_down::DropDown;
-use crate::config::model::{Behavior, Config, Display};
+use crate::config::model::{Behavior, Config, Display, Font};
+use crate::input::mouse::MouseState;
 use crate::terminal::emulation::TerminalPane;
 use crate::terminal::font::{FontEngine, TextMetrics};
 use crate::terminal::pty::{Pty, PtyEvent};
@@ -68,6 +70,10 @@ pub struct App {
     behavior: Behavior,
     /// Display / monitor selection (Task 13): follow-mouse vs default screen.
     display: Display,
+    /// The live font config; `font.size` is mutated by zoom (Ctrl+wheel).
+    font_cfg: Font,
+    /// Mouse drag state for text selection (Task 14).
+    mouse: MouseState,
 }
 
 impl App {
@@ -158,6 +164,8 @@ impl App {
             dropdown,
             behavior: config.behavior.clone(),
             display: config.display.clone(),
+            font_cfg: config.font.clone(),
+            mouse: MouseState::default(),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -278,6 +286,45 @@ impl App {
     #[allow(dead_code)]
     pub fn hwnd(&self) -> HWND {
         self.hwnd
+    }
+
+    /// Zoom the font by `step` points (clamped to 6..32), rebuilding the font
+    /// engine, renderer, grid and ConPTY size when the size actually changes.
+    ///
+    /// Shared with Task 15's Ctrl+= / Ctrl+- app actions. Mouse wheel zoom
+    /// (Ctrl+wheel, Task 14) calls [`Self::zoom_in`] / [`Self::zoom_out`].
+    fn zoom(&mut self, step: f32) {
+        let old = self.font_cfg.size;
+        self.font_cfg.size = (old + step).clamp(6.0, 32.0);
+        if self.font_cfg.size == old {
+            return;
+        }
+        let Some(font) = FontEngine::new(&self.font_cfg).ok() else { return };
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_font(&font);
+            let metrics = renderer.metrics();
+            let cells = grid_cells(self.client_width, self.client_height, &metrics);
+            let _ = renderer.resize(self.client_width as f32, self.client_height as f32, cells);
+            if let Some(pane) = self.pane.as_mut() {
+                pane.resize(cells.0, cells.1);
+            }
+            if let Some(pty) = self.pty.as_ref() {
+                let _ = pty.resize(cells.0 as u16, cells.1 as u16);
+            }
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, true);
+            }
+        }
+    }
+
+    /// Zoom in one point (Ctrl+wheel up / Task 15 Ctrl+=).
+    pub fn zoom_in(&mut self) {
+        self.zoom(1.0);
+    }
+
+    /// Zoom out one point (Ctrl+wheel down / Task 15 Ctrl+-).
+    pub fn zoom_out(&mut self) {
+        self.zoom(-1.0);
     }
 }
 

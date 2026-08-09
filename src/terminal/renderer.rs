@@ -17,6 +17,7 @@
 use std::io;
 
 use alacritty_terminal::grid::GridIterator;
+use alacritty_terminal::selection::SelectionRange;
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::term::{RenderableContent, RenderableCursor};
@@ -101,6 +102,26 @@ struct RunKey {
     fg: Color,
     bg: Color,
     underline: bool,
+}
+
+/// A live selection's highlight, applied to every cell it covers.
+///
+/// The renderer draws selected cells in the theme's selection foreground /
+/// background instead of their own colors; overriding the [`RunKey`] during
+/// aggregation naturally splits runs at selection boundaries, which is the
+/// correct behavior (the selected span gets its own background fill).
+struct SelectionOverride {
+    /// The selection's grid-space range (from `RenderableContent::selection`).
+    range: SelectionRange,
+    /// Override foreground (`theme.selection_fg`) as a `Color::Spec`.
+    fg: Color,
+    /// Override background (`theme.selection_bg`) as a `Color::Spec`.
+    bg: Color,
+}
+
+/// Wrap a theme color as an alacritty `Color::Spec` (the `RunKey` color type).
+fn selection_color(c: crate::config::model::Rgb) -> Color {
+    Color::Spec(alacritty_terminal::vte::ansi::Rgb { r: c.r, g: c.g, b: c.b })
 }
 
 impl Renderer {
@@ -243,12 +264,24 @@ impl Renderer {
         self.background.draw(&self.d2d_ctx, self.size);
 
         // Split the content: the grid iterator is consumed by run collection,
-        // while colors, the cursor and the display offset are read after it.
-        // `display_offset` is required to map the grid-absolute lines the
-        // iterator yields (and the cursor's line) onto visible screen rows.
-        let RenderableContent { display_iter, cursor, colors, display_offset, .. } = content;
+        // while colors, the cursor, the selection and the display offset are
+        // read after it. `display_offset` is required to map the grid-absolute
+        // lines the iterator yields (and the cursor's line) onto visible screen
+        // rows; `selection` (if any) highlights the covered cells.
+        let RenderableContent { display_iter, cursor, colors, display_offset, selection, .. } =
+            content;
 
-        let lines = collect_all_runs(display_iter, rows, display_offset);
+        // Selected cells draw in the theme's selection colors instead of their
+        // own. `RenderableContent::selection` is `None` when there is no (or an
+        // empty) selection, so the override is only present when something is
+        // actually selected.
+        let selection_override = selection.map(|range| SelectionOverride {
+            range,
+            fg: selection_color(self.theme.selection_fg),
+            bg: selection_color(self.theme.selection_bg),
+        });
+
+        let lines = collect_all_runs(display_iter, rows, display_offset, selection_override.as_ref());
         for line in &lines {
             for run in line {
                 draw_run(&self.render_target, &self.font, &self.theme, colors, run)?;
@@ -309,6 +342,20 @@ impl Renderer {
     pub fn metrics(&self) -> crate::terminal::font::TextMetrics {
         self.font.metrics
     }
+
+    /// Replace the font engine (factories + text format + metrics) with `font`.
+    ///
+    /// Used by zoom to rebuild the engine at a new point size. The DirectWrite /
+    /// Direct2D factories are shared COM handles (cloning them keeps both
+    /// engines alive), so only the cached text format and cell metrics differ.
+    pub fn set_font(&mut self, font: &FontEngine) {
+        self.font = FontEngine {
+            factory: font.factory.clone(),
+            d2d_factory: font.d2d_factory.clone(),
+            text_format: font.text_format.clone(),
+            metrics: font.metrics,
+        };
+    }
 }
 
 /// Current client size of `hwnd` in pixels.
@@ -341,7 +388,17 @@ fn visible_row(line: i32, display_offset: usize) -> i32 {
 /// cannot re-iterate per line), so runs are bucketed per line in a single pass.
 /// `display_offset` maps the grid-absolute lines the iterator yields onto
 /// screen rows (see [`visible_row`]); lines outside `0..rows` are skipped.
-fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize, display_offset: usize) -> Vec<Vec<Run>> {
+///
+/// `selection` optionally overrides the fg/bg of every cell it covers, so a
+/// live selection renders highlighted. Membership uses alacritty's own
+/// `SelectionRange::contains` on the cell's grid point, which matches the
+/// renderer's coordinate space exactly (including wrapped lines).
+fn collect_all_runs(
+    iter: GridIterator<'_, Cell>,
+    rows: usize,
+    display_offset: usize,
+    selection: Option<&SelectionOverride>,
+) -> Vec<Vec<Run>> {
     let mut lines: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
     let mut current: Option<Run> = None;
 
@@ -366,11 +423,21 @@ fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize, display_offset: u
             }
             continue;
         }
-        let key = RunKey {
+        let mut key = RunKey {
             fg: cell.fg,
             bg: cell.bg,
             underline: cell.flags.contains(Flags::UNDERLINE),
         };
+        // Selected cells draw in the selection palette. Overriding the key here
+        // splits the run at selection boundaries (adjacent cells with different
+        // keys are never merged), so the highlight's background fill covers
+        // exactly the selected span.
+        if let Some(sel) = selection {
+            if sel.range.contains(idx.point) {
+                key.fg = sel.fg;
+                key.bg = sel.bg;
+            }
+        }
 
         if let Some(run) = current.as_mut() {
             if run.line == row && run.key == key && run.start_col + run.cols == col {
@@ -699,7 +766,7 @@ mod tests {
         // The top of history shows the oldest four fed lines in order, one per
         // visible row — they must not be dropped or shifted to the top rows.
         let RenderableContent { display_iter, .. } = content;
-        let lines = collect_all_runs(display_iter, 4, 5);
+        let lines = collect_all_runs(display_iter, 4, 5, None);
         assert_eq!(lines.len(), 4);
         let row_text = |row: usize| -> String {
             lines[row].iter().map(|run| run.text.clone()).collect::<String>()
@@ -720,7 +787,7 @@ mod tests {
         let mut pane = TerminalPane::new(10, 3, 100);
         pane.feed("a公b".as_bytes());
         let RenderableContent { display_iter, .. } = pane.content();
-        let lines = collect_all_runs(display_iter, 3, 0);
+        let lines = collect_all_runs(display_iter, 3, 0, None);
         let runs = &lines[0];
         // One contiguous run covers the whole row; the wide glyph must NOT
         // split it into two runs.
@@ -755,5 +822,52 @@ mod tests {
             cursor_row < 0 || cursor_row as usize >= 4,
             "cursor must be clipped off-screen, got row {cursor_row}"
         );
+    }
+
+    #[test]
+    fn collect_all_runs_highlights_selection() {
+        use alacritty_terminal::index::{Column, Line, Point};
+
+        let mut pane = TerminalPane::new(20, 3, 100);
+        pane.feed(b"hello world");
+        // Select linear indices 0..=4 -> "hello" on row 0.
+        pane.set_selection_linear(0, 4, 20);
+        let content = pane.content();
+        let selection = content.selection.expect("a selection is present");
+        assert_eq!(selection.start, Point::new(Line(0), Column(0)));
+        assert_eq!(selection.end, Point::new(Line(0), Column(4)));
+
+        let theme = Theme::default_dark();
+        let sel = SelectionOverride {
+            range: selection,
+            fg: selection_color(theme.selection_fg),
+            bg: selection_color(theme.selection_bg),
+        };
+        let RenderableContent { display_iter, .. } = content;
+        let lines = collect_all_runs(display_iter, 3, 0, Some(&sel));
+
+        // The selected "hello" must be its own run drawn in the selection
+        // colors; the rest of the line must NOT use them.
+        let runs = &lines[0];
+        let sel_run = runs.iter().find(|r| r.key.bg == sel.bg).expect("a selected run exists");
+        assert_eq!(sel_run.text, "hello");
+        assert_eq!(sel_run.key.fg, sel.fg);
+        let unselected: String =
+            runs.iter().filter(|r| r.key.bg != sel.bg).map(|r| r.text.clone()).collect();
+        assert!(unselected.starts_with(" world"), "unselected text was {unselected:?}");
+        assert_eq!(runs.len(), 2, "selection must split the row into exactly two runs");
+    }
+
+    #[test]
+    fn collect_all_runs_without_selection_keeps_previous_behavior() {
+        // A `None` selection override must not change run aggregation at all:
+        // the "a公b" wide-glyph row still folds into a single contiguous run.
+        let mut pane = TerminalPane::new(10, 3, 100);
+        pane.feed("a公b".as_bytes());
+        let RenderableContent { display_iter, .. } = pane.content();
+        let lines = collect_all_runs(display_iter, 3, 0, None);
+        let runs = &lines[0];
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].cols, 10);
     }
 }

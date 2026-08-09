@@ -15,6 +15,7 @@
 //! function is the contract the tests exercise.
 
 pub mod keys;
+pub mod mouse;
 
 /// A direction used for tab navigation / tab-matrix moves. Defined here so
 /// Task 9 (matrix) and Task 15 (manager) reuse it directly.

@@ -10,6 +10,8 @@ use std::rc::Rc;
 
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Column, Line, Point, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::term::{Config, RenderableContent, Term, TermDamage};
 use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 
@@ -152,6 +154,53 @@ impl TerminalPane {
     pub fn reset_damage(&mut self) {
         self.term.reset_damage();
     }
+
+    /// Select the linear cell range `[start_idx, end_idx]` (inclusive) in the
+    /// VISIBLE viewport.
+    ///
+    /// View rows are converted to grid lines using the term's display offset
+    /// (the renderer maps grid line `L` to view row `L + offset`, so this is the
+    /// inverse: `row - offset`), then the term's smart (non-rectangular)
+    /// selection is set to span exactly those cells. `start_idx > end_idx` is
+    /// tolerated and normalized.
+    pub fn set_selection_linear(&mut self, start_idx: usize, end_idx: usize, cols: usize) {
+        if cols == 0 {
+            return;
+        }
+        let (start_idx, end_idx) = if start_idx <= end_idx {
+            (start_idx, end_idx)
+        } else {
+            (end_idx, start_idx)
+        };
+        let display_offset = self.term.grid().display_offset();
+        let start = Point::new(
+            Line(start_idx as i32 / cols as i32 - display_offset as i32),
+            Column(start_idx % cols),
+        );
+        let end = Point::new(
+            Line(end_idx as i32 / cols as i32 - display_offset as i32),
+            Column(end_idx % cols),
+        );
+
+        // A simple selection anchored at `start` (side Left) and dragged to
+        // `end` (side Right) covers exactly the inclusive range [start, end] —
+        // the same construction alacritty uses for a mouse drag.
+        let mut selection = Selection::new(SelectionType::Simple, start, Side::Left);
+        selection.update(end, Side::Right);
+        self.term.selection = Some(selection);
+        *self.needs_redraw.borrow_mut() = true;
+    }
+
+    /// Clear the active selection.
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+        *self.needs_redraw.borrow_mut() = true;
+    }
+
+    /// The selected text, if a selection is active.
+    pub fn selection_to_string(&self) -> Option<String> {
+        self.term.selection_to_string()
+    }
 }
 
 #[cfg(test)]
@@ -189,5 +238,30 @@ mod tests {
         let mut p = pane();
         p.resize(20, 5);
         assert_eq!(p.content().display_iter.count(), 20 * 5);
+    }
+
+    #[test]
+    fn selection_linear_to_string() {
+        // 20 columns keeps "hello world" on one line: indices 0..=4 = "hello".
+        let mut p = TerminalPane::new(20, 3, 100);
+        p.feed(b"hello world");
+        p.set_selection_linear(0, 4, 20);
+        assert_eq!(p.selection_to_string(), Some("hello".to_string()));
+
+        // Clearing the selection removes the selected text.
+        p.clear_selection();
+        assert_eq!(p.selection_to_string(), None);
+    }
+
+    #[test]
+    fn selection_linear_multi_line() {
+        let mut p = TerminalPane::new(10, 3, 100);
+        // "hello world" wraps across two 10-col rows: row0 = "hello worl",
+        // row1 = "d".
+        p.feed(b"hello world");
+        // Select linear indices 6..=10: row0 cols 6..=9 ("worl") + row1 col 0
+        // ("d") = "world".
+        p.set_selection_linear(6, 10, 10);
+        assert_eq!(p.selection_to_string(), Some("world".to_string()));
     }
 }

@@ -15,9 +15,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_ME
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, SetWindowPos,
     SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR,
-    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
+    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER,
 };
 
+use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
 use super::{grid_cells, App};
 use crate::input::{map_key, KeyAction};
 use crate::terminal::pty::{PtyEvent, WM_APP_FG_CHANGED, WM_APP_PTY_DATA, WM_APP_PTY_EXITED};
@@ -155,6 +157,102 @@ pub unsafe extern "system" fn wndproc(
                 // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
                 // already handled; swallow it so characters are not doubled.
                 WM_CHAR => return LRESULT(0),
+                // Left-button press: anchor the selection drag at the pointer
+                // and clear any previous selection. No xterm mouse-report
+                // sequence is sent — v1 does drag-to-select only.
+                WM_LBUTTONDOWN => {
+                    let x = (lparam.0 & 0xFFFF) as i32 as f32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                    if let Some(renderer) = app.renderer.as_ref() {
+                        app.mouse.metrics = renderer.metrics();
+                    }
+                    app.mouse.origin = (x, y);
+                    app.mouse.current = (x, y);
+                    app.mouse.selecting = true;
+                    if let Some(pane) = app.pane.as_mut() {
+                        pane.clear_selection();
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    return LRESULT(0);
+                }
+                // Left-button drag: track the pointer and extend the selection
+                // over the linear cell range spanned by origin..current.
+                WM_MOUSEMOVE => {
+                    if app.mouse.selecting {
+                        let x = (lparam.0 & 0xFFFF) as i32 as f32;
+                        let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                        app.mouse.current = (x, y);
+                        if let Some(renderer) = app.renderer.as_ref() {
+                            let cols =
+                                grid_cells(app.client_width, app.client_height, &renderer.metrics()).0;
+                            if let Some((start, end)) = app.mouse.selection_range(cols) {
+                                if let Some(pane) = app.pane.as_mut() {
+                                    pane.set_selection_linear(start, end, cols);
+                                }
+                            }
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    return LRESULT(0);
+                }
+                // Left-button release: finalize the selection (the pointer may
+                // have moved since the last MOUSEMOVE), then copy the selected
+                // text to the clipboard. The selection stays visible.
+                WM_LBUTTONUP => {
+                    let x = (lparam.0 & 0xFFFF) as i32 as f32;
+                    let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
+                    app.mouse.current = (x, y);
+                    if let Some(renderer) = app.renderer.as_ref() {
+                        let cols =
+                            grid_cells(app.client_width, app.client_height, &renderer.metrics()).0;
+                        if let Some((start, end)) = app.mouse.selection_range(cols) {
+                            if let Some(pane) = app.pane.as_mut() {
+                                pane.set_selection_linear(start, end, cols);
+                            }
+                        }
+                    }
+                    app.mouse.selecting = false;
+                    if let Some(pane) = app.pane.as_ref() {
+                        if let Some(text) = pane.selection_to_string() {
+                            if !text.is_empty() {
+                                copy_to_clipboard(hwnd, &text);
+                            }
+                        }
+                    }
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    return LRESULT(0);
+                }
+                // Right / middle button: paste the clipboard into the shell.
+                WM_RBUTTONUP | WM_MBUTTONUP => {
+                    if let Some(text) = paste_from_clipboard() {
+                        if let Some(pty) = app.pty.as_ref() {
+                            let _ = pty.write(text.as_bytes());
+                        }
+                    }
+                    return LRESULT(0);
+                }
+                // Mouse wheel: Ctrl → zoom font size; otherwise scroll the
+                // display 3 lines per wheel notch.
+                WM_MOUSEWHEEL => {
+                    let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16;
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    if ctrl {
+                        if delta > 0 {
+                            app.zoom_in();
+                        } else if delta < 0 {
+                            app.zoom_out();
+                        }
+                    } else {
+                        let dir = delta.signum() as i32;
+                        if dir != 0 {
+                            if let Some(pane) = app.pane.as_mut() {
+                                pane.scroll_display(dir * 3);
+                            }
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    return LRESULT(0);
+                }
                 // Global F12 hotkey (registered in App::run). When about to
                 // EXPAND (window currently hidden), teleport to the target
                 // monitor first — the mouse's screen (follow_mouse_screen) or
