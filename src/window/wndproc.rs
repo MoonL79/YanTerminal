@@ -59,11 +59,20 @@ pub unsafe extern "system" fn wndproc(
                 // grid is client-minus-tab-bar, and the active pane/PTY are
                 // resized in step. DirectComposition does not auto-invalidate,
                 // so relayout forces a repaint.
+                //
+                // On minimize, WM_SIZE fires with a 0x0 client area. The stored
+                // client size is still updated (it drives the next real
+                // relayout), but the resize path is skipped: relayout would
+                // floor the grid to 1x1 and resize every pane/PTY to 1x1,
+                // corrupting shell/scrollback state, only to be recomputed on
+                // restore.
                 WM_SIZE => {
                     let size = lparam.0 as u32;
                     app.client_width = (size & 0xFFFF) as i32;
                     app.client_height = ((size >> 16) & 0xFFFF) as i32;
-                    app.relayout();
+                    if app.client_width > 0 && app.client_height > 0 {
+                        app.relayout();
+                    }
                     return LRESULT(0);
                 }
                 // Per-monitor V2: lParam holds a pointer to the suggested RECT.

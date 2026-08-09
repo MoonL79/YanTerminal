@@ -81,6 +81,13 @@ pub struct Renderer {
     background: BackgroundLayer,
     /// Swap-chain buffer size in pixels.
     size: (f32, f32),
+    /// Whether a frame is currently open (between [`Self::begin_frame`] and
+    /// [`Self::end_frame`]). Guards the draw/present calls: if `begin_frame`
+    /// fails (e.g. `GetBuffer` or `CreateBitmapFromDxgiSurface`), the D2D
+    /// target is not bound, so `render_terminal` / `draw_tab_bar` become no-ops
+    /// and `end_frame` skips `EndDraw`/`Present` instead of drawing on or
+    /// presenting a stale/null target.
+    frame_begun: bool,
 }
 
 /// A horizontal span of cells sharing one foreground, background and underline
@@ -226,6 +233,7 @@ impl Renderer {
             theme: theme.clone(),
             background: background_layer,
             size: (px_w as f32, px_h as f32),
+            frame_begun: false,
         })
     }
 
@@ -240,6 +248,10 @@ impl Renderer {
     /// cycles per `WM_PAINT` — which with a 2-buffer flip chain left the bar's
     /// buffer (whose terminal area was never freshly painted) on screen.
     pub fn begin_frame(&mut self) -> io::Result<()> {
+        // A frame is not open until the target is successfully bound; clear the
+        // flag first so any `?` below leaves the guard set (the draw/present
+        // calls then become no-ops instead of touching a stale/null target).
+        self.frame_begun = false;
         // Swap-chain back buffer -> D2D bitmap target.
         let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
         let surface: IDXGISurface =
@@ -255,6 +267,9 @@ impl Renderer {
         unsafe { self.render_target.BeginDraw() };
         unsafe { self.render_target.Clear(Some(&transparent)) };
         self.background.draw(&self.d2d_ctx, self.size);
+        // The target is bound and the draw batch is open; only now is the frame
+        // considered begun, so a failure above keeps the guard set.
+        self.frame_begun = true;
         Ok(())
     }
 
@@ -278,6 +293,11 @@ impl Renderer {
         cells: (usize, usize),
         terminal_rect: (f32, f32, f32, f32),
     ) -> io::Result<()> {
+        // No-op unless a frame is actually open (a failed `begin_frame` left the
+        // D2D target unbound; drawing on it would clip/transform a stale image).
+        if !self.frame_begun {
+            return Ok(());
+        }
         let (_, rows) = cells;
 
         // Clip the terminal text to the terminal rect and translate the render
@@ -355,6 +375,10 @@ impl Renderer {
         theme: &Theme,
         cells: &[TabBarCell],
     ) -> io::Result<()> {
+        // No-op unless a frame is actually open (see `render_terminal`).
+        if !self.frame_begun {
+            return Ok(());
+        }
         // The whole bar strip: the inactive background tiles empty cells too.
         let (bx, by, bw, bh) = rect;
         let bar_brush: ID2D1SolidColorBrush = unsafe {
@@ -424,12 +448,33 @@ impl Renderer {
     /// End a frame begun with [`Self::begin_frame`]: end the D2D drawing
     /// batch, release the swap-chain buffer reference, and present. The target
     /// is released BEFORE the present so the back buffer can flip.
+    ///
+    /// If no frame is open (a failed [`Self::begin_frame`]) this is a no-op:
+    /// `EndDraw`/`Present` would operate on an indeterminate target. Both calls
+    /// also log their HRESULT on failure — `EndDraw` errors indicate a
+    /// corrupted D2D device, and `Present` errors surface a lost device
+    /// (`DXGI_ERROR_DEVICE_REMOVED`/`RESET`). No recovery is attempted here;
+    /// the next `begin_frame` resets the guard.
     pub fn end_frame(&mut self) -> io::Result<()> {
-        let _ = unsafe { self.render_target.EndDraw(None, None) };
+        if !self.frame_begun {
+            return Ok(());
+        }
+        if let Err(e) = unsafe { self.render_target.EndDraw(None, None) } {
+            log::error!("renderer: EndDraw failed: {e}");
+        }
         // Release the D2D reference to the swap-chain buffer before it flips.
         unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
         let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
-        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+        // `Present` returns the HRESULT directly; `is_err()` covers the
+        // `DXGI_ERROR_DEVICE_REMOVED` / `DXGI_ERROR_DEVICE_RESET` lost-device
+        // cases. The HRESULT is logged raw (hex) — it identifies the failure.
+        let hr = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+        if hr.is_err() {
+            log::error!("renderer: Present failed: HRESULT {:#010x}", hr.0);
+        } else {
+            // The frame was presented; the next `begin_frame` opens a new one.
+            self.frame_begun = false;
+        }
         Ok(())
     }
 
