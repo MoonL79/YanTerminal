@@ -62,6 +62,7 @@ YanTerminal 是一根"永远在后台待命"的终端:
 # 顶层键必须先于任何 [表] 声明(TOML 中表头之后无法回到根级,
 # 写在 [font] 之后的键会变成 font.xxx 而被静默忽略)
 tab_dock = "top"                # 默认 "top";取值 top | bottom | left | right
+tab_max_width = 180             # 默认 180;单个 tab 的最大宽度(窗口 DIP 单位),按栏宽自适应每行 tab 数
 # scrollback = 10000            # 默认 10000;每个标签页的滚动回看行数
 
 [shell]
@@ -113,6 +114,20 @@ name = "yakuake"                # 默认 "yakuake";内置 yakuake / xterm,或任
 family = "Cascadia Mono"        # 默认 "Consolas"
 size = 13.0                     # 默认 12.0(磅)
 weight = 400                    # 默认 400;常规 400,粗体 700
+
+[keybindings]                   # 快捷键:动作名 → 组合键;缺省时使用默认表(见"快捷键表")
+# toggle_visible = "f12"        # 全局热键
+# new_tab = "ctrl+shift+t"
+# close_tab = "ctrl+shift+w"
+# quit = "ctrl+shift+q"
+# copy = "ctrl+shift+c"
+# paste = "ctrl+shift+v"
+# paste2 = "shift+insert"
+# toggle_full_height = "ctrl+shift+f"
+# move_tab_up = "ctrl+shift+up" / move_tab_down / move_tab_left / move_tab_right
+# navigate_up = "shift+up" / navigate_down / navigate_left / navigate_right
+# zoom_in = "ctrl+=" / zoom_out = "ctrl+-"
+# open_settings = "ctrl+,"
 ```
 
 关于 **`background.opacity`**:它是**统一**的透明度——同一个 alpha 同时作用于背景色与背景图片(不叠加两层 alpha),文字与光标始终完全不透明。因此把 opacity 设成 `90`,背景图片和纯色背景会一起变透明,不会出现"图片叠在透明色上"的双重叠加。
@@ -123,11 +138,14 @@ weight = 400                    # 默认 400;常规 400,粗体 700
 
 > 以下按键绑定逐条对照 `src/input/mod.rs`(按键映射)与 `src/window/wndproc.rs`(窗口/鼠标处理)验证。`Ctrl+字母` 一律**透传**给 shell(如 `Ctrl+C` 中断、`Ctrl+D` EOF),应用层从不拦截。
 
+> 以下快捷键**全部可配置**:在设置面板(快捷键分类)里点选录入,或直接编辑 `[keybindings]`(见配置示例)。默认绑定见下表。
+
 ### 应用层快捷键
 
 | 按键 | 动作 | 说明 |
 | --- | --- | --- |
-| `F12` | 展开 / 收起下拉终端 | 注册为**全局热键**,窗口隐藏时也有效;展开前会先移动到目标屏幕 |
+| `F12`(可配置) | 展开 / 收起下拉终端 | 注册为**全局热键**,窗口隐藏时也有效;展开前会先移动到目标屏幕 |
+| `Ctrl+,` | 打开设置面板 | 显式保存 `Ctrl+S`、`Esc` 取消 |
 | `Ctrl+Shift+T` | 新建标签页 | 继承当前标签页的工作目录(`cd` 之后新开页会留在原目录) |
 | `Ctrl+Shift+W` | 关闭当前标签页 | 关闭最后一个标签页会收起窗口 |
 | `Ctrl+Shift+Q` | 退出程序 | |
@@ -170,6 +188,21 @@ weight = 400                    # 默认 400;常规 400,粗体 700
 - `Alt+字母`:前缀 `ESC` 再写字符(Meta 组合)。
 - 特殊键 → VT 转义序列:`Enter`→`\r`;`Backspace`→`\x7f`(DEL,单字符删除;`\x08` 会被 ConPTY 当成 Ctrl+H 而整词删除)、`Ctrl+Backspace`→`\x08`(cmd 中为删词);`Esc`→`\x1b`;`Tab`→`\t`、`Shift+Tab`→`\x1b[Z`;方向键→`\x1b[A/B/C/D`(带 Ctrl/Shift/Alt 时带修饰参数);`Home`/`End`→`\x1b[H`/`\x1b[F`;`PgUp`/`PgDn`/`Insert`/`Delete`→`\x1b[5~`/`\x1b[6~`/`\x1b[2~`/`\x1b[3~`;`F1`–`F12`→`\x1b[11~`…`\x1b[24~`。
 
+## 设置面板
+
+按 **`Ctrl+,`**(可配置)打开窗口内绘制的设置面板,按类分 tab 编辑 `config.toml` 的任意字段:
+
+- **常规**:shell 命令 / 参数 / 起始目录、`tab_dock`、`tab_max_width`、`scrollback`。
+- **外观**:字体族 / 字号 / 字重、主题名、背景透明度 / 图片 / 适配,以及全部主题颜色(十六进制 `#rrggbb` 文本编辑)。
+- **行为**:失焦自动收起、作用域、跟随鼠标屏幕、默认屏幕。
+- **快捷键**:逐项进入"捕获"模式,按下目标组合键即绑定(纯修饰键不触发;`Esc` 取消捕获)。
+
+操作:`↑/↓` 移动焦点,`Enter` 进入编辑 / 翻转布尔 / 循环枚举 / 进入按键捕获,`←/→` 切换分类,滚轮滚动列表。编辑文本/数值/颜色时,`Enter` 提交(数值自动钳制到合法范围,颜色要求 `#rrggbb`),`Esc` 放弃。
+
+**显式保存**:修改只在内存中的工作副本进行,**`Ctrl+S` 或点"保存"按钮**才写入 `%APPDATA%\YanTerminal\config.toml` 并即时生效;`Esc` 或"取消"丢弃本次改动。
+
+标有 **"(重启后生效)"** 的字段(`shell.*`、`tab_dock`、`scrollback`)只写入文件,需要重启程序后生效;其余字段(字体、主题、背景、`tab_max_width`、快捷键、行为、显示)保存后立即生效。
+
 ## Windows Terminal 配置复用
 
 YanTerminal 会自动读取 Windows Terminal 的 `settings.json` 作为兜底(仅在 `config.toml` **没有显式设置**对应键时生效)。查找路径依次为:
@@ -192,7 +225,7 @@ YanTerminal 会自动读取 Windows Terminal 的 `settings.json` 作为兜底(�
 以下为当前版本已知、且暂时不打算修复(或需手动环境验证)的行为,按对用户可见程度列出:
 
 1. **输入法(IME)与部分键盘布局**:字符输入按**美式布局**的虚拟键映射(`key_to_char`)生成,未接入 `ToUnicodeEx` / IME。因此**中文、日文等输入法无法直接输入**,`AltGr`(许多国际布局的 `Ctrl+Alt`)组合键也会被忽略。对美式布局 + 纯英文输入无影响。
-2. **F12 全局热键可能被占用**:如果系统中其它程序已注册 F12,`RegisterHotKey` 会失败(启动时在 stderr 打印 `ERROR_HOTKEY_ALREADY_REGISTERED`),窗口将**无法**通过 F12 切换;此时 F12 按键会退化为向 shell 透传 VT 序列。关闭占用程序后重启即可。
+2. **全局热键与其它程序冲突**:默认 `F12` 可能已被占用。现在可在设置面板(快捷键 → `toggle_visible`)或 `[keybindings]` 里改绑任意组合键;若改绑后注册仍失败(如组合键也被占用),启动时在 stderr 打印错误,该热键不生效,重启占用的程序或换绑即可。
 3. **拖拽选中超出窗口边缘**:未使用 `SetCapture`/`ReleaseCapture`,按住鼠标拖出窗口边缘后选区会冻结;在窗口外松开不会结束选中 / 触发复制。
 4. **高 DPI 缩放不精确**:渲染坐标按 96 DPI 的 DIP 计算(设备上下文未按显示器 DPI 重设),仅在 100% 缩放时与物理像素 1:1。在 125% / 150% 等高 DPI 屏幕上,网格行列数与文字实际显示会偏大(行/列数偏多)。
 5. **背景图片在非 100% 缩放下裁切有偏差**:`cover` 模式裁剪用的源矩形取自 `GetPixelSize()`(物理像素),而 D2D 源矩形是 DIP,高 DPI 屏幕或非 96 DPI 图片下两者会错位。
