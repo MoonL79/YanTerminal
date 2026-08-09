@@ -166,6 +166,22 @@ pub unsafe extern "system" fn wndproc(
                 // registered global hotkey (Task 13) delivered as WM_HOTKEY, so
                 // the system never sends us WM_KEYDOWN for it.
                 WM_KEYDOWN => {
+                    // While the settings panel is open it owns every key: the
+                    // shell must not receive input (including Ctrl+D — the
+                    // panel context has no EOF meaning, matching the spec).
+                    if app.settings.is_open() {
+                        let vk = wparam.0 as u16;
+                        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                        let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                        match app.settings.handle_key(vk, ctrl, shift, alt) {
+                            crate::settings::PanelKeyResult::Save => app.save_settings(),
+                            crate::settings::PanelKeyResult::Close => app.settings.cancel(),
+                            crate::settings::PanelKeyResult::Consumed => {}
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        return LRESULT(0);
+                    }
                     let vk = wparam.0 as u16;
                     // GetKeyState returns i16; the high bit (pressed) is set iff
                     // the value is negative.
@@ -590,7 +606,16 @@ fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
         }
         AppAction::OpenSettings => {
             // Bound to Ctrl+, by DEFAULT_COMBOS. The settings panel lands in
-            // Task 4; nothing to dispatch until then.
+            // Task 6: open it on a clone of the live config and size its body
+            // viewport from the current client area.
+            app.settings.open(&app.config);
+            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
+                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
+                .max(1.0) as usize;
+            app.settings.set_viewport(rows);
+            unsafe {
+                let _ = InvalidateRect(Some(hwnd), None, true);
+            }
         }
         AppAction::Quit => {
             let _ = unsafe { PostMessageW(Some(hwnd), WM_DESTROY, WPARAM(0), LPARAM(0)) };

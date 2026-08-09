@@ -1,5 +1,6 @@
 mod config;
 mod input;
+mod settings;
 mod tabs;
 mod terminal;
 mod window;

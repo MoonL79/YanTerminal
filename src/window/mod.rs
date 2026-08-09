@@ -35,6 +35,7 @@ use crate::config::model::Config;
 use crate::input::keymap::Combo;
 use crate::input::Keymap;
 use crate::input::mouse::MouseState;
+use crate::settings::SettingsPanel;
 use crate::tabs::bar::{layout_rects, tab_cells};
 use crate::tabs::manager::{TabId, TabManager};
 use crate::terminal::font::{FontEngine, TextMetrics};
@@ -72,6 +73,9 @@ pub struct App {
     keymap: Keymap,
     /// The live global hotkey combo.
     hotkey_combo: Combo,
+    /// The settings panel state machine; opened via `AppAction::OpenSettings`
+    /// (Ctrl+,) and painted by `Renderer::draw_settings` (Task 7).
+    settings: SettingsPanel,
     /// The drop-down's non-full-height ratio, restored when `ToggleFullHeight`
     /// switches back off.
     base_height_ratio: f32,
@@ -184,6 +188,7 @@ impl App {
             tab_drag: None,
             mouse: MouseState::default(),
             hotkey_combo: hotkey_combo_from(config),
+            settings: SettingsPanel::new(),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -376,6 +381,23 @@ impl App {
             Some(m) => grid_cells(terminal_rect.2 as i32, terminal_rect.3 as i32, &m),
             None => (80, 24),
         }
+    }
+
+    /// Persist the settings panel's working config and apply it live.
+    /// (Fully implemented in Task 8; a stub keeps the wndproc routing compiling.)
+    pub(crate) fn save_settings(&mut self) {
+        let cfg = self.settings.take_config();
+        self.apply_config(&cfg);
+        self.settings.close();
+        unsafe {
+            let _ = InvalidateRect(Some(self.hwnd), None, true);
+        }
+    }
+
+    /// Apply `cfg` as the live config (font/theme/background/keymap/hotkey/
+    /// layout). Filled in by Task 8; the stub keeps Task 6 self-contained.
+    fn apply_config(&mut self, cfg: &Config) {
+        self.config = cfg.clone();
     }
 }
 
