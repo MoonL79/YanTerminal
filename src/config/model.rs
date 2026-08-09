@@ -22,7 +22,7 @@ pub enum Dock {
 
 impl Default for Dock {
     fn default() -> Self {
-        Dock::Bottom
+        Dock::Top
     }
 }
 
@@ -298,7 +298,7 @@ impl Config {
             theme_name: "yakuake".to_string(),
             theme: Theme::default_dark(),
             scrollback: 10000,
-            tab_dock: Dock::Bottom,
+            tab_dock: Dock::Top,
         }
     }
 }

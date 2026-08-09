@@ -467,4 +467,70 @@ mod tests {
         assert!(out.contains("hello-from-pty"), "got: {}", out);
         pty.write(b"exit\r").ok();
     }
+
+    #[test]
+    #[ignore] // needs a real Windows session; CI / headless environments may not run it
+    fn backspace_byte_semantics_in_cmd() {
+        // Ground truth for the user-reported "backspace deletes everything
+        // before a space / the whole line" bug. The app maps Backspace to
+        // `\x08` (BS); ConPTY converts that into Ctrl+H word-delete semantics,
+        // so cmd's submitted line loses the whole preceding word. The ConPTY
+        // convention is `\x7f` (DEL) for backspace. This test feeds one line
+        // with each byte and asserts on the command cmd actually runs.
+        let (tx, rx) = mpsc::channel();
+        let pty = Pty::spawn("cmd.exe", &[], None, 80, 24, tx, HWND::default()).unwrap();
+
+        fn collect(
+            pty: &Pty,
+            rx: &mpsc::Receiver<PtyEvent>,
+            until: impl Fn(&str) -> bool,
+        ) -> String {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let mut out = String::new();
+            while !until(&out) && std::time::Instant::now() < deadline {
+                match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(PtyEvent::Data { bytes, .. }) => {
+                        let text = String::from_utf8_lossy(&bytes);
+                        // Reply to every cursor-position query; cmd blocks on it
+                        // and a reply that races its read is lost.
+                        if text.contains("\x1b[6n") {
+                            pty.write(b"\x1b[1;1R").ok();
+                        }
+                        out.push_str(&text);
+                    }
+                    Ok(PtyEvent::Exited { .. }) => break,
+                    Err(_) => {}
+                }
+            }
+            out
+        }
+
+        // cmd's "command not recognized" error, in either the zh-CN or en-US
+        // system locale.
+        let errored = |out: &str| out.contains("不是内部") || out.contains("not recognized");
+
+        // Wait for cmd's banner so the first command does not race startup.
+        collect(&pty, &rx, |out| out.contains("Microsoft Windows"));
+
+        // \x08 (BS, the app's current byte) — reproduce the word-eat bug:
+        // `abc def` + backspace + `xyz` → the edited line is `abc xyz`
+        // (the whole preceding word, space included, was deleted).
+        pty.write(b"abc def\x08xyz\r").unwrap();
+        let out1 = collect(&pty, &rx, errored);
+        assert!(
+            out1.contains("abc xyz"),
+            "expected \\x08 to eat the word; got output:\n{out1}"
+        );
+
+        // \x7f (DEL, the candidate fix) — one character only:
+        // `ghi jkl` + backspace + `xyz` → the edited line is `ghi jkxyz`.
+        pty.write(b"ghi jkl\x7fxyz\r").unwrap();
+        let out2 = collect(&pty, &rx, errored);
+        assert!(
+            out2.contains("ghi jkxyz"),
+            "expected \\x7f to delete one character; got output:\n{out2}"
+        );
+
+        pty.write(b"exit\r").ok();
+    }
 }

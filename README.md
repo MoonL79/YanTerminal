@@ -6,7 +6,7 @@
 
 YanTerminal 是一根"永远在后台待命"的终端:
 
-- 按 **F12**(全局热键)即可从屏幕边缘(默认底部)下拉展开 / 收起,行为与 Linux 上的 Yakuake / Guake 一致。
+- 按 **F12**(全局热键)即可从屏幕边缘(默认顶部)下拉展开 / 收起,行为与 Linux 上的 Yakuake / Guake 一致。
 - 原生体验:ConPTY 伪终端、DirectWrite 字体测量、Direct2D 渲染,启动快、无 WebView 的进程开销。
 - 多标签页:支持矩阵布局、拖拽排序、方向键导航、工作目录继承。
 - 焦点感知:点击其他窗口(或桌面)后自动收起(可按显示器范围 / 全局配置)。
@@ -61,7 +61,7 @@ YanTerminal 是一根"永远在后台待命"的终端:
 
 # 顶层键必须先于任何 [表] 声明(TOML 中表头之后无法回到根级,
 # 写在 [font] 之后的键会变成 font.xxx 而被静默忽略)
-tab_dock = "bottom"             # 默认 "bottom";取值 top | bottom | left | right
+tab_dock = "top"                # 默认 "top";取值 top | bottom | left | right
 # scrollback = 10000            # 默认 10000;每个标签页的滚动回看行数
 
 [shell]
@@ -168,7 +168,7 @@ weight = 400                    # 默认 400;常规 400,粗体 700
 - **`Ctrl+Space`** → NUL;`Ctrl+[` → ESC;`Ctrl+\` → FS;`Ctrl+]` → GS;`Ctrl+_` → US;`Ctrl+^` → RS。
 - 普通字符 / `Shift` 字母:直接写入(注意:目前按**美式布局**映射,见"已知限制")。
 - `Alt+字母`:前缀 `ESC` 再写字符(Meta 组合)。
-- 特殊键 → VT 转义序列:`Enter`→`\r`;`Backspace`→`\x08`;`Esc`→`\x1b`;`Tab`→`\t`、`Shift+Tab`→`\x1b[Z`;方向键→`\x1b[A/B/C/D`(带 Ctrl/Shift/Alt 时带修饰参数);`Home`/`End`→`\x1b[H`/`\x1b[F`;`PgUp`/`PgDn`/`Insert`/`Delete`→`\x1b[5~`/`\x1b[6~`/`\x1b[2~`/`\x1b[3~`;`F1`–`F12`→`\x1b[11~`…`\x1b[24~`。
+- 特殊键 → VT 转义序列:`Enter`→`\r`;`Backspace`→`\x7f`(DEL,单字符删除;`\x08` 会被 ConPTY 当成 Ctrl+H 而整词删除)、`Ctrl+Backspace`→`\x08`(cmd 中为删词);`Esc`→`\x1b`;`Tab`→`\t`、`Shift+Tab`→`\x1b[Z`;方向键→`\x1b[A/B/C/D`(带 Ctrl/Shift/Alt 时带修饰参数);`Home`/`End`→`\x1b[H`/`\x1b[F`;`PgUp`/`PgDn`/`Insert`/`Delete`→`\x1b[5~`/`\x1b[6~`/`\x1b[2~`/`\x1b[3~`;`F1`–`F12`→`\x1b[11~`…`\x1b[24~`。
 
 ## Windows Terminal 配置复用
 

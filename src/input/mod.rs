@@ -131,8 +131,17 @@ pub fn vt_sequence(vk: u16, ctrl: bool, shift: bool, alt: bool) -> Option<Vec<u8
 
     // Single-control-character keys.
     match vk {
-        0x0D => return Some(b"\r".to_vec()),   // Enter → CR
-        0x08 => return Some(b"\x08".to_vec()), // Backspace → BS
+        0x0D => return Some(b"\r".to_vec()), // Enter → CR
+        // Backspace → DEL (`\x7f`), not BS (`\x08`). ConPTY converts the raw
+        // byte to a key event and reads `\x08` as Ctrl+H, whose console
+        // binding is *delete word* — so a plain `\x08` backspace eats the whole
+        // preceding word, or the entire line when there is no space. `\x7f`
+        // maps to a plain Backspace key event (single-char delete). This is the
+        // same convention Windows Terminal / alacritty write to the ConPTY
+        // input. Ctrl+Backspace keeps `\x08`, which cmd binds to delete-word.
+        0x08 => {
+            return Some(if ctrl { b"\x08".to_vec() } else { b"\x7f".to_vec() });
+        }
         0x1B => return Some(b"\x1b".to_vec()), // Esc → ESC
         // Tab → HT; Shift+Tab → back-tab.
         0x09 => return Some(if shift { b"\x1b[Z".to_vec() } else { b"\t".to_vec() }),
@@ -334,6 +343,22 @@ mod tests {
         assert_eq!(vt_sequence(0x0D, false, false, false), Some(b"\r".to_vec()));      // Enter
         assert_eq!(vt_sequence(0x09, false, true, false), Some(b"\x1b[Z".to_vec()));   // Shift+Tab
         assert_eq!(vt_sequence(0x21, false, false, false), Some(b"\x1b[5~".to_vec())); // PgUp
+    }
+
+    #[test]
+    fn backspace_sends_del_not_bs() {
+        // Plain Backspace must be `\x7f` (DEL): ConPTY converts the raw byte to
+        // a key event, and `\x08` reads as Ctrl+H — which cmd binds to delete
+        // word, the reported bug (deletes everything before a space, or the
+        // whole line). Ctrl+Backspace keeps `\x08` (cmd's delete-word binding).
+        assert_eq!(
+            map_key(0x08, false, false, false, true),
+            KeyAction::PassThrough(vec![0x7f])
+        );
+        assert_eq!(
+            map_key(0x08, true, false, false, true),
+            KeyAction::PassThrough(vec![0x08])
+        );
     }
 
     #[test]
