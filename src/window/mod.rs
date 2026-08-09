@@ -31,8 +31,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use self::drop_down::DropDown;
-use crate::config::model::{Behavior, Config, Display, Font, Theme};
+use crate::config::model::Config;
 use crate::input::keymap::Combo;
+use crate::input::Keymap;
 use crate::input::mouse::MouseState;
 use crate::tabs::bar::{layout_rects, tab_cells};
 use crate::tabs::manager::{TabId, TabManager};
@@ -64,12 +65,13 @@ pub struct App {
     /// Drop-down dock / slide-animation state (Task 12). A plain value: it
     /// holds no Win32 handles, so it moves with the `App` freely.
     dropdown: DropDown,
-    /// Focus-lost behavior (Task 13): whether to auto-retract and the scope.
-    behavior: Behavior,
-    /// Display / monitor selection (Task 13): follow-mouse vs default screen.
-    display: Display,
-    /// The live font config; `font.size` is mutated by zoom (Ctrl+= / Ctrl+-).
-    font_cfg: Font,
+    /// The single source of truth for every setting (replaces the scattered
+    /// behavior/display/font_cfg/theme fields).
+    config: Config,
+    /// The live keymap, rebuilt when settings are saved.
+    keymap: Keymap,
+    /// The live global hotkey combo.
+    hotkey_combo: Combo,
     /// The drop-down's non-full-height ratio, restored when `ToggleFullHeight`
     /// switches back off.
     base_height_ratio: f32,
@@ -78,11 +80,6 @@ pub struct App {
     tab_drag: Option<TabId>,
     /// Mouse drag state for text selection (Task 14).
     mouse: MouseState,
-    /// The resolved theme (tab-bar colors are re-read every paint).
-    theme: Theme,
-    /// The configured global hotkey combo (default F12), parsed from
-    /// `config.keybindings["toggle_visible"]`.
-    hotkey_combo: Combo,
 }
 
 impl App {
@@ -181,13 +178,11 @@ impl App {
             manager,
             pty_rx,
             dropdown,
-            behavior: config.behavior.clone(),
-            display: config.display.clone(),
-            font_cfg: config.font.clone(),
+            config: config.clone(),
+            keymap: Keymap::from_named(&config.keybindings).unwrap_or_else(|_| Keymap::default()),
             base_height_ratio,
             tab_drag: None,
             mouse: MouseState::default(),
-            theme: config.theme.clone(),
             hotkey_combo: hotkey_combo_from(config),
         };
 
@@ -225,7 +220,7 @@ impl App {
                 app.manager.matrix.fixed,
                 tab_rect,
             );
-            let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
+            let _ = renderer.draw_tab_bar(tab_rect, &app.config.theme, &bar_cells);
             let _ = renderer.end_frame();
         }
 
@@ -261,7 +256,7 @@ impl App {
         // focus moves to another window on the same monitor (or anywhere, for
         // Global scope). WINEVENT_OUTOFCONTEXT runs the callback on a system
         // thread; the retract decision is made in the wndproc on this thread.
-        let fg_hook = if self.behavior.auto_hide_on_focus_lost {
+        let fg_hook = if self.config.behavior.auto_hide_on_focus_lost {
             unsafe {
                 SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
@@ -276,7 +271,7 @@ impl App {
         } else {
             HWINEVENTHOOK::default()
         };
-        if self.behavior.auto_hide_on_focus_lost && fg_hook.0.is_null() {
+        if self.config.behavior.auto_hide_on_focus_lost && fg_hook.0.is_null() {
             log::error!("SetWinEventHook failed: focus-lost auto-retract disabled");
         }
         // Restart the launch slide: App::new's renderer/PTY setup consumed a
@@ -319,12 +314,12 @@ impl App {
     /// Shared with Task 15's Ctrl+= / Ctrl+- app actions. Mouse wheel zoom
     /// (Ctrl+wheel, Task 14) calls [`Self::zoom_in`] / [`Self::zoom_out`].
     fn zoom(&mut self, step: f32) {
-        let old = self.font_cfg.size;
-        self.font_cfg.size = (old + step).clamp(6.0, 32.0);
-        if self.font_cfg.size == old {
+        let old = self.config.font.size;
+        self.config.font.size = (old + step).clamp(6.0, 32.0);
+        if self.config.font.size == old {
             return;
         }
-        let Some(font) = FontEngine::new(&self.font_cfg).ok() else { return };
+        let Some(font) = FontEngine::new(&self.config.font).ok() else { return };
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_font(&font);
         }

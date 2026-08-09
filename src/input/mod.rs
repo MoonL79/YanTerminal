@@ -2,8 +2,8 @@
 //! passthrough, plus VT escape-sequence generation.
 //!
 //! Task 8 produces the pure mapping layer that Task 15's tab manager consumes:
-//! [`map_key`] decides whether a `WM_KEYDOWN` is an application action (new
-//! tab, close tab, …), a pass-through byte stream for the shell (typed
+//! [`map_key_with`] decides whether a `WM_KEYDOWN` is an application action
+//! (new tab, close tab, …), a pass-through byte stream for the shell (typed
 //! characters, Ctrl+C, arrow keys, …), or should be ignored. [`vt_sequence`]
 //! turns special keys into the VT escape sequences a shell expects.
 //!
@@ -19,8 +19,6 @@ pub mod keymap;
 pub mod mouse;
 
 pub use keymap::{Combo, Keymap};
-
-use std::sync::LazyLock;
 
 /// A direction used for tab navigation / tab-matrix moves. Defined here so
 /// Task 9 (matrix) and Task 15 (manager) reuse it directly.
@@ -65,10 +63,9 @@ pub enum KeyAction {
     Ignore,
 }
 
-/// The built-in default keymap, built once (not per keystroke).
-static DEFAULT_KEYMAP: LazyLock<Keymap> = LazyLock::new(Keymap::default);
-
-/// Map a virtual-key code + modifier state to a [`KeyAction`].
+/// Map a virtual-key code + modifier state to a [`KeyAction`], resolved
+/// against an explicit [`Keymap`] (the window passes the one rebuilt from
+/// `config.keybindings`).
 ///
 /// Priority (Task 8 Step 3): strict `Ctrl+Shift` application bindings first,
 /// then plain `Ctrl+letter` → control byte (0x01–0x1a) passthrough, then
@@ -79,13 +76,6 @@ static DEFAULT_KEYMAP: LazyLock<Keymap> = LazyLock::new(Keymap::default);
 /// `focused == false` suppresses application actions — a minimal sensible
 /// default; full focus semantics are Task 13's job — while leaving the
 /// passthrough paths unchanged.
-pub fn map_key(vk: u16, ctrl: bool, shift: bool, alt: bool, focused: bool) -> KeyAction {
-    map_key_with(vk, ctrl, shift, alt, focused, &DEFAULT_KEYMAP)
-}
-
-/// Like [`map_key`], but resolved against an explicit [`Keymap`] (the window
-/// passes the one rebuilt from `config.keybindings`). The priority order and
-/// every passthrough branch are identical to [`map_key`].
 pub fn map_key_with(
     vk: u16,
     ctrl: bool,
@@ -274,52 +264,58 @@ fn encode_char(c: char) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    /// Map through the built-in default keymap, mirroring what `map_key`
+    /// provided before it was folded into [`map_key_with`].
+    fn map_default(vk: u16, ctrl: bool, shift: bool, alt: bool, focused: bool) -> KeyAction {
+        map_key_with(vk, ctrl, shift, alt, focused, &Keymap::default())
+    }
+
     #[test]
     fn app_actions_bindings() {
         // Ctrl+Shift+T
-        assert_eq!(map_key('T' as u16, true, true, false, true), KeyAction::App(AppAction::NewTab));
+        assert_eq!(map_default('T' as u16, true, true, false, true), KeyAction::App(AppAction::NewTab));
         // Ctrl+Shift+W
-        assert_eq!(map_key('W' as u16, true, true, false, true), KeyAction::App(AppAction::CloseTab));
+        assert_eq!(map_default('W' as u16, true, true, false, true), KeyAction::App(AppAction::CloseTab));
         // Ctrl+Shift+Q
-        assert_eq!(map_key('Q' as u16, true, true, false, true), KeyAction::App(AppAction::Quit));
+        assert_eq!(map_default('Q' as u16, true, true, false, true), KeyAction::App(AppAction::Quit));
         // Shift+右 = 导航
         assert_eq!(
-            map_key(0x27, false, true, false, true),
+            map_default(0x27, false, true, false, true),
             KeyAction::App(AppAction::NavigateTab(MoveDir::Right))
         );
         // Ctrl+Shift+下 = 移动 tab
         assert_eq!(
-            map_key(0x28, true, true, false, true),
+            map_default(0x28, true, true, false, true),
             KeyAction::App(AppAction::MoveTab(MoveDir::Down))
         );
         // Ctrl+C 透传
-        assert_eq!(map_key('C' as u16, true, false, false, true), KeyAction::PassThrough(vec![0x03]));
+        assert_eq!(map_default('C' as u16, true, false, false, true), KeyAction::PassThrough(vec![0x03]));
         // Ctrl+D 透传(永不拦截)
-        assert_eq!(map_key('D' as u16, true, false, false, true), KeyAction::PassThrough(vec![0x04]));
+        assert_eq!(map_default('D' as u16, true, false, false, true), KeyAction::PassThrough(vec![0x04]));
         // Ctrl+Shift+C = 复制, Ctrl+Shift+V = 粘贴
-        assert_eq!(map_key('C' as u16, true, true, false, true), KeyAction::App(AppAction::Copy));
-        assert_eq!(map_key('V' as u16, true, true, false, true), KeyAction::App(AppAction::Paste));
+        assert_eq!(map_default('C' as u16, true, true, false, true), KeyAction::App(AppAction::Copy));
+        assert_eq!(map_default('V' as u16, true, true, false, true), KeyAction::App(AppAction::Paste));
         // Ctrl+Shift+F = 全屏高切换
         assert_eq!(
-            map_key('F' as u16, true, true, false, true),
+            map_default('F' as u16, true, true, false, true),
             KeyAction::App(AppAction::ToggleFullHeight)
         );
         // Shift+Insert = 粘贴
-        assert_eq!(map_key(0x2D, false, true, false, true), KeyAction::App(AppAction::Paste));
+        assert_eq!(map_default(0x2D, false, true, false, true), KeyAction::App(AppAction::Paste));
         // 普通字符键透传
-        assert_eq!(map_key('A' as u16, false, false, false, true), KeyAction::PassThrough(b"a".to_vec()));
+        assert_eq!(map_default('A' as u16, false, false, false, true), KeyAction::PassThrough(b"a".to_vec()));
         // Shift+PgUp / Shift+PgDn = 滚动(不产生 AppAction,由 scroll 单独处理,这里返回 Ignore)
-        assert_eq!(map_key(0x21, false, true, false, true), KeyAction::Ignore); // Shift+PgUp 交给滚动逻辑
+        assert_eq!(map_default(0x21, false, true, false, true), KeyAction::Ignore); // Shift+PgUp 交给滚动逻辑
     }
 
     #[test]
     fn ctrl_zoom_bindings() {
         // Ctrl+= → ZoomIn (0xBB is '=' on the US layout).
-        assert_eq!(map_key(0xBB, true, false, false, true), KeyAction::App(AppAction::ZoomIn));
+        assert_eq!(map_default(0xBB, true, false, false, true), KeyAction::App(AppAction::ZoomIn));
         // Ctrl+- → ZoomOut (0xBD is '-').
-        assert_eq!(map_key(0xBD, true, false, false, true), KeyAction::App(AppAction::ZoomOut));
+        assert_eq!(map_default(0xBD, true, false, false, true), KeyAction::App(AppAction::ZoomOut));
         // Ctrl+Shift+- must stay the Ctrl+_ → US control byte, not ZoomOut.
-        assert_eq!(map_key(0xBD, true, true, false, true), KeyAction::PassThrough(vec![0x1f]));
+        assert_eq!(map_default(0xBD, true, true, false, true), KeyAction::PassThrough(vec![0x1f]));
     }
 
     #[test]
@@ -337,11 +333,11 @@ mod tests {
         // word, the reported bug (deletes everything before a space, or the
         // whole line). Ctrl+Backspace keeps `\x08` (cmd's delete-word binding).
         assert_eq!(
-            map_key(0x08, false, false, false, true),
+            map_default(0x08, false, false, false, true),
             KeyAction::PassThrough(vec![0x7f])
         );
         assert_eq!(
-            map_key(0x08, true, false, false, true),
+            map_default(0x08, true, false, false, true),
             KeyAction::PassThrough(vec![0x08])
         );
     }
@@ -353,7 +349,7 @@ mod tests {
             ('A', 0x01), ('B', 0x02), ('C', 0x03), ('D', 0x04), ('E', 0x05), ('Z', 0x1a),
         ] {
             assert_eq!(
-                map_key(letter as u16, true, false, false, true),
+                map_default(letter as u16, true, false, false, true),
                 KeyAction::PassThrough(vec![ctl]),
                 "Ctrl+{letter}"
             );
@@ -363,33 +359,33 @@ mod tests {
     #[test]
     fn ctrl_special_bracket_keys() {
         // Ctrl+[ → ESC, Ctrl+\ → FS, Ctrl+] → GS.
-        assert_eq!(map_key(0xDB, true, false, false, true), KeyAction::PassThrough(vec![0x1b]));
-        assert_eq!(map_key(0xDC, true, false, false, true), KeyAction::PassThrough(vec![0x1c]));
-        assert_eq!(map_key(0xDD, true, false, false, true), KeyAction::PassThrough(vec![0x1d]));
+        assert_eq!(map_default(0xDB, true, false, false, true), KeyAction::PassThrough(vec![0x1b]));
+        assert_eq!(map_default(0xDC, true, false, false, true), KeyAction::PassThrough(vec![0x1c]));
+        assert_eq!(map_default(0xDD, true, false, false, true), KeyAction::PassThrough(vec![0x1d]));
         // Ctrl+_ (Ctrl+Shift+-) → US.
-        assert_eq!(map_key(0xBD, true, true, false, true), KeyAction::PassThrough(vec![0x1f]));
+        assert_eq!(map_default(0xBD, true, true, false, true), KeyAction::PassThrough(vec![0x1f]));
     }
 
     #[test]
     fn shifted_letters_and_symbols_pass_through_uppercased() {
         // Pure Shift transform: base char 'a' → 'A', '1' → '!', ';' → ':'.
-        assert_eq!(map_key('A' as u16, false, true, false, true), KeyAction::PassThrough(b"A".to_vec()));
-        assert_eq!(map_key(0x31, false, true, false, true), KeyAction::PassThrough(b"!".to_vec()));
-        assert_eq!(map_key(0xBA, false, true, false, true), KeyAction::PassThrough(b":".to_vec()));
+        assert_eq!(map_default('A' as u16, false, true, false, true), KeyAction::PassThrough(b"A".to_vec()));
+        assert_eq!(map_default(0x31, false, true, false, true), KeyAction::PassThrough(b"!".to_vec()));
+        assert_eq!(map_default(0xBA, false, true, false, true), KeyAction::PassThrough(b":".to_vec()));
     }
 
     #[test]
     fn unfocused_suppresses_app_actions_only() {
         // App bindings are suppressed when not focused...
-        assert_eq!(map_key('T' as u16, true, true, false, false), KeyAction::PassThrough(vec![0x14]));
+        assert_eq!(map_default('T' as u16, true, true, false, false), KeyAction::PassThrough(vec![0x14]));
         // ...while plain passthrough is unchanged.
-        assert_eq!(map_key('A' as u16, false, false, false, false), KeyAction::PassThrough(b"a".to_vec()));
-        assert_eq!(map_key(0x0D, false, false, false, false), KeyAction::PassThrough(b"\r".to_vec()));
+        assert_eq!(map_default('A' as u16, false, false, false, false), KeyAction::PassThrough(b"a".to_vec()));
+        assert_eq!(map_default(0x0D, false, false, false, false), KeyAction::PassThrough(b"\r".to_vec()));
     }
 
     #[test]
     fn alt_letter_prefixes_escape() {
-        assert_eq!(map_key('B' as u16, false, false, true, true), KeyAction::PassThrough(b"\x1bb".to_vec()));
+        assert_eq!(map_default('B' as u16, false, false, true, true), KeyAction::PassThrough(b"\x1bb".to_vec()));
     }
 
     #[test]

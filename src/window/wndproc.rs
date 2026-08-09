@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
 use super::App;
-use crate::input::{map_key, AppAction, KeyAction, MoveDir};
+use crate::input::{map_key_with, AppAction, KeyAction, MoveDir};
 use crate::tabs::bar::{close_button_at, tab_cells, tab_index_at};
 use crate::tabs::cwd::read_process_cwd;
 use crate::tabs::manager::TabId;
@@ -154,7 +154,7 @@ pub unsafe extern "system" fn wndproc(
                             app.manager.matrix.fixed,
                             tab_rect,
                         );
-                        let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
+                        let _ = renderer.draw_tab_bar(tab_rect, &app.config.theme, &bar_cells);
                         let _ = renderer.end_frame();
                     }
                     return LRESULT(0);
@@ -172,7 +172,7 @@ pub unsafe extern "system" fn wndproc(
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-                    match map_key(vk, ctrl, shift, alt, true) {
+                    match map_key_with(vk, ctrl, shift, alt, true, &app.keymap) {
                         KeyAction::PassThrough(bytes) => {
                             if let Some(tab) = app.manager.active_mut() {
                                 let _ = tab.pty.write(&bytes);
@@ -421,10 +421,10 @@ pub unsafe extern "system" fn wndproc(
                     if wparam.0 as i32 == super::hotkey::HOTKEY_ID {
                         let expanding = !app.dropdown.visible;
                         if expanding {
-                            let id = if app.display.follow_mouse_screen {
+                            let id = if app.config.display.follow_mouse_screen {
                                 super::hotkey::mouse_monitor_id()
                             } else {
-                                super::hotkey::monitor_by_index(app.display.default_screen)
+                                super::hotkey::monitor_by_index(app.config.display.default_screen)
                             };
                             super::hotkey::set_window_to_monitor(hwnd, id);
                         }
@@ -467,22 +467,28 @@ pub unsafe extern "system" fn wndproc(
                 // terminal's own monitor, so under CurrentMonitor scope the
                 // window retracts (collapses) when it is on that monitor.
                 WM_APP_FG_CHANGED => {
-                    let fg = GetForegroundWindow();
-                    let fg_is_self = fg == app.hwnd;
-                    let term_mon = super::hotkey::window_monitor_id(app.hwnd);
-                    let fg_mon = if fg.0.is_null() {
-                        Some(term_mon)
-                    } else {
-                        Some(super::hotkey::window_monitor_id(fg))
-                    };
-                    let decision = crate::window::focus::decide_retract(
-                        app.behavior.focus_lost_scope,
-                        fg_is_self,
-                        Some(term_mon),
-                        fg_mon,
-                    );
-                    if decision == crate::window::focus::Retract::Retract && app.dropdown.visible {
-                        app.dropdown.toggle();
+                    // Live toggle: the WinEvent hook stays registered for the
+                    // app lifetime, but the retract decision honors the current
+                    // setting, so disabling auto-hide in the settings panel
+                    // takes effect immediately.
+                    if app.config.behavior.auto_hide_on_focus_lost {
+                        let fg = GetForegroundWindow();
+                        let fg_is_self = fg == app.hwnd;
+                        let term_mon = super::hotkey::window_monitor_id(app.hwnd);
+                        let fg_mon = if fg.0.is_null() {
+                            Some(term_mon)
+                        } else {
+                            Some(super::hotkey::window_monitor_id(fg))
+                        };
+                        let decision = crate::window::focus::decide_retract(
+                            app.config.behavior.focus_lost_scope,
+                            fg_is_self,
+                            Some(term_mon),
+                            fg_mon,
+                        );
+                        if decision == crate::window::focus::Retract::Retract && app.dropdown.visible {
+                            app.dropdown.toggle();
+                        }
                     }
                     return LRESULT(0);
                 }
