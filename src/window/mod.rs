@@ -340,6 +340,7 @@ impl App {
     /// Recompute the terminal grid size from the current client area, resize
     /// the swap chain / active pane / active PTY to match, and repaint.
     fn relayout(&mut self) {
+        self.manager.update_matrix_fixed(self.client_width as f32, self.client_height as f32);
         let (cols, rows) = self.terminal_cells();
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.resize(

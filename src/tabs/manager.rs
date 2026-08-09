@@ -16,17 +16,13 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 
-use crate::config::model::Config;
+use crate::config::model::{Config, Dock};
 use crate::input::MoveDir;
 use crate::tabs::bar::TabBarItem;
 use crate::tabs::matrix::TabMatrix;
 use crate::tabs::title::foreground_child_name;
 use crate::terminal::emulation::TerminalPane;
 use crate::terminal::pty::{Pty, PtyEvent};
-
-/// Cap on tabs per row (Top/Bottom) / per column (Left/Right). Beyond this the
-/// matrix wraps into a second row/column and the bar grows thicker.
-const TABS_PER_ROW: usize = 4;
 
 /// Minimum title-poll interval in milliseconds. `foreground_child_name` takes
 /// a toolhelp snapshot; it must be throttled, never called per data chunk.
@@ -80,6 +76,9 @@ pub struct TabManager {
     starting_dir: Option<String>,
     /// Scrollback capacity for each pane.
     scrollback: usize,
+    /// Maximum width of one tab cell (Top/Bottom docks); the grid column count
+    /// is `floor(bar width / this)`.
+    tab_max_width: f32,
     /// Shell basename (fallback title level).
     shell_name: String,
     /// Monotonic tab-id counter.
@@ -104,6 +103,7 @@ impl TabManager {
             shell_args: config.shell.args.clone(),
             starting_dir: config.shell.starting_directory.clone(),
             scrollback: config.scrollback,
+            tab_max_width: config.tab_max_width,
             shell_name: shell_basename(&config.shell.command),
             next_id: 0,
         };
@@ -156,7 +156,6 @@ impl TabManager {
         self.tabs.push(id);
         self.pids.insert(pid, id);
         self.matrix.add(id.0 as usize);
-        self.update_fixed();
         self.focus(id);
         Ok(id)
     }
@@ -179,7 +178,6 @@ impl TabManager {
             self.active = next_active_after_removal(&pre_order, was_active.map(|a| a.0 as usize), id.0 as usize)
                 .map(|v| TabId(v as u32));
         }
-        self.update_fixed();
     }
 
     /// Close the tab whose child process has `pid`.
@@ -309,10 +307,21 @@ impl TabManager {
             .collect()
     }
 
-    /// Keep `matrix.fixed` at `TABS_PER_ROW` (or fewer while the tab count is
-    /// small) so a growing tab list wraps into multiple rows/columns.
-    fn update_fixed(&mut self) {
-        self.matrix.fixed = self.matrix.len().max(1).min(TABS_PER_ROW);
+    /// Recompute `matrix.fixed` from the client size. Driven by `App::relayout()`
+    /// — no longer by the tab count, so tabs never stretch to fill a row.
+    pub fn update_matrix_fixed(&mut self, client_w: f32, client_h: f32) {
+        self.matrix.fixed = fixed_for(self.matrix.dock, client_w, client_h, self.tab_max_width).max(1);
+    }
+}
+
+/// Pure: the `matrix.fixed` count (tabs per row / per column) for a dock +
+/// client size + max tab width. Top/Bottom: per row = `floor(bar width /
+/// tab_max_width)`; Left/Right: per column = `floor(bar height /
+/// TAB_BAR_ROW_H)`. Always at least 1.
+pub fn fixed_for(dock: Dock, client_w: f32, client_h: f32, tab_max_width: f32) -> usize {
+    match dock {
+        Dock::Top | Dock::Bottom => (client_w / tab_max_width.max(1.0)).floor().max(1.0) as usize,
+        Dock::Left | Dock::Right => (client_h / crate::tabs::bar::TAB_BAR_ROW_H).floor().max(1.0) as usize,
     }
 }
 
@@ -414,5 +423,19 @@ mod tests {
         assert_eq!(shell_basename("cmd"), "cmd");
         assert_eq!(shell_basename("C:\\Windows\\System32\\cmd.exe"), "cmd.exe");
         assert_eq!(shell_basename("/usr/bin/pwsh"), "pwsh");
+    }
+
+    #[test]
+    fn fixed_for_adapts_to_client_size() {
+        use crate::config::model::Dock;
+        // Top/Bottom: per row = floor(bar width / tab_max_width).
+        assert_eq!(fixed_for(Dock::Top, 1920.0, 1080.0, 180.0), 10);
+        assert_eq!(fixed_for(Dock::Bottom, 1920.0, 1080.0, 180.0), 10);
+        assert_eq!(fixed_for(Dock::Top, 1280.0, 720.0, 180.0), 7);
+        assert_eq!(fixed_for(Dock::Top, 400.0, 300.0, 180.0), 2);
+        assert_eq!(fixed_for(Dock::Top, 100.0, 100.0, 180.0), 1);  // minimum 1
+        // Left/Right: per column = floor(bar height / TAB_BAR_ROW_H).
+        assert_eq!(fixed_for(Dock::Left, 1920.0, 1080.0, 180.0), 45);
+        assert_eq!(fixed_for(Dock::Left, 1920.0, 20.0, 180.0), 1); // minimum 1
     }
 }
