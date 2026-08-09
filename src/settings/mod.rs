@@ -194,6 +194,10 @@ impl SettingsPanel {
         self.error.as_deref()
     }
 
+    pub fn set_error(&mut self, msg: String) {
+        self.error = Some(msg);
+    }
+
     pub fn set_category(&mut self, category: Category) {
         self.category = category;
         self.scroll = 0;

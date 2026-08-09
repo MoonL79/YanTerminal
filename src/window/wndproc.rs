@@ -71,6 +71,12 @@ pub unsafe extern "system" fn wndproc(
                     app.client_width = (size & 0xFFFF) as i32;
                     app.client_height = ((size >> 16) & 0xFFFF) as i32;
                     if app.client_width > 0 && app.client_height > 0 {
+                        if app.settings.is_open() {
+                            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
+                                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
+                                .max(1.0) as usize;
+                            app.settings.set_viewport(rows);
+                        }
                         app.relayout();
                     }
                     return LRESULT(0);

@@ -383,10 +383,28 @@ impl App {
         }
     }
 
-    /// Persist the settings panel's working config and apply it live.
-    /// (Fully implemented in Task 8; a stub keeps the wndproc routing compiling.)
+    /// Persist the settings panel's working config to `config.toml` and apply
+    /// it live. On a write failure the panel stays open (the edit is not lost)
+    /// and the error line shows the cause.
     pub(crate) fn save_settings(&mut self) {
         let cfg = self.settings.take_config();
+        let path = match crate::config::config_path() {
+            Some(p) => p,
+            None => {
+                self.settings.set_error("无法定位 %APPDATA%".to_string());
+                return;
+            }
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = crate::config::to_toml_string(&cfg);
+        if let Err(e) = std::fs::write(&path, text) {
+            log::error!("save settings: write config.toml failed: {e}");
+            self.settings.set_error(format!("写入失败: {e}"));
+            return;
+        }
+        log::info!("settings saved to {}", path.display());
         self.apply_config(&cfg);
         self.settings.close();
         unsafe {
@@ -394,10 +412,30 @@ impl App {
         }
     }
 
-    /// Apply `cfg` as the live config (font/theme/background/keymap/hotkey/
-    /// layout). Filled in by Task 8; the stub keeps Task 6 self-contained.
+    /// Apply `cfg` as the live configuration: font (rebuild), theme,
+    /// background (rebuild the layer), keymap + global hotkey (re-register),
+    /// and relayout (tab_max_width may have changed). Restart-only fields
+    /// (shell.*, tab_dock, scrollback) are written to disk but NOT applied here.
     fn apply_config(&mut self, cfg: &Config) {
         self.config = cfg.clone();
+        if let Some(f) = FontEngine::new(&cfg.font).ok() {
+            if let Some(r) = self.renderer.as_mut() {
+                r.set_font(&f);
+            }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.update_theme(&cfg.theme);
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            r.update_background(&cfg.background);
+        }
+        self.keymap = Keymap::from_named(&cfg.keybindings).unwrap_or_else(|_| Keymap::default());
+        self.hotkey_combo = hotkey_combo_from(cfg);
+        hotkey::unregister_hotkey(self.hwnd, hotkey::HOTKEY_ID);
+        if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID, &self.hotkey_combo) {
+            log::error!("re-register hotkey {} failed: {e}", self.hotkey_combo.format());
+        }
+        self.relayout();
     }
 }
 

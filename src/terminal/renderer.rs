@@ -621,6 +621,13 @@ impl Renderer {
         self.background.color = theme.background;
     }
 
+    /// Rebuild the background layer from a new background config (opacity,
+    /// image, image_fit). Called when settings are saved — the base color is
+    /// refreshed by [`Self::update_theme`], which the App calls first.
+    pub fn update_background(&mut self, bg: &Background) {
+        self.background = BackgroundLayer::load(bg, self.theme.background, &self.d2d_ctx);
+    }
+
     /// The cell geometry the grid is laid out with.
     ///
     /// The App uses this to compute `cells` from the client size.
