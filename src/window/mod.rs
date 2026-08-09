@@ -8,6 +8,7 @@
 pub mod wndproc;
 
 use std::io;
+use std::sync::mpsc;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
@@ -25,6 +26,7 @@ use windows::core::PCWSTR;
 use crate::config::model::Config;
 use crate::terminal::emulation::TerminalPane;
 use crate::terminal::font::{FontEngine, TextMetrics};
+use crate::terminal::pty::{Pty, PtyEvent};
 use crate::terminal::renderer::Renderer;
 
 /// Window class name for the application's single top-level window.
@@ -47,6 +49,14 @@ pub struct App {
     renderer: Option<Renderer>,
     /// Terminal emulation pane driving the renderer.
     pane: Option<TerminalPane>,
+    /// ConPTY child running the configured shell (spawned in [`App::new`]).
+    ///
+    /// `WM_KEYDOWN` writes mapped bytes into it; `WM_APP_PTY_DATA` reads its
+    /// output back through `pty_rx` and into `pane`.
+    pty: Option<Pty>,
+    /// Receiver side of the PTY reader-thread channel, drained on every
+    /// `WM_APP_PTY_DATA` wake-up.
+    pty_rx: Option<mpsc::Receiver<PtyEvent>>,
 }
 
 impl App {
@@ -125,6 +135,8 @@ impl App {
             client_height: 0,
             renderer: None,
             pane: None,
+            pty: None,
+            pty_rx: None,
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -134,20 +146,35 @@ impl App {
         app.client_width = cr.right - cr.left;
         app.client_height = cr.bottom - cr.top;
 
-        // Build the renderer and a smoke pane, and push the first frame.
+        // Build the renderer, spawn the configured shell inside a ConPTY, and
+        // push the first frame.
         //
         // DirectComposition does not auto-invalidate, so the explicit render
         // here is what makes the text visible before any WM_PAINT arrives.
+        // The pane starts empty; the shell's prompt arrives asynchronously via
+        // WM_APP_PTY_DATA → feed → take_pty_writes → write (the loop wired in
+        // the wndproc below).
         let font = FontEngine::new(&config.font)?;
         let mut renderer = Renderer::new(hwnd, &font, &config.theme)?;
-        let mut pane = TerminalPane::new(80, 24, 1000);
-        pane.feed(b"hello yan\r\n");
         let cells = grid_cells(app.client_width, app.client_height, &font.metrics);
+        let (pty_tx, pty_rx) = mpsc::channel();
+        let pty = Pty::spawn(
+            &config.shell.command,
+            &config.shell.args,
+            config.shell.starting_directory.as_deref(),
+            cells.0 as u16,
+            cells.1 as u16,
+            pty_tx,
+            hwnd,
+        )?;
+        let pane = TerminalPane::new(cells.0, cells.1, config.scrollback);
         // RenderableContent is consumed by value (its display iterator is not
         // Clone), so build it fresh from the pane each frame.
         renderer.render(pane.content(), cells)?;
         app.renderer = Some(renderer);
         app.pane = Some(pane);
+        app.pty = Some(pty);
+        app.pty_rx = Some(pty_rx);
 
         // WndProc -> App wiring. The pointer registered here stays valid for
         // the synchronous WM_PAINT forced below; `run()` re-registers the live

@@ -6,15 +6,19 @@
 //! sent synchronously during `CreateWindowExW` (before the user data is set)
 //! fall through to [`DefWindowProcW`].
 
+use std::sync::mpsc::TryRecvError;
+
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, GWLP_USERDATA,
-    WM_DESTROY, WM_DPICHANGED, WM_PAINT, WM_SIZE,
+    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SIZE,
 };
 
 use super::{grid_cells, App};
-use crate::terminal::pty::{WM_APP_FG_CHANGED, WM_APP_PTY_DATA, WM_APP_PTY_EXITED};
+use crate::input::{map_key, KeyAction};
+use crate::terminal::pty::{PtyEvent, WM_APP_FG_CHANGED, WM_APP_PTY_DATA, WM_APP_PTY_EXITED};
 
 /// The window procedure: forwards messages to the [`App`] via `GWLP_USERDATA`.
 pub unsafe extern "system" fn wndproc(
@@ -44,6 +48,14 @@ pub unsafe extern "system" fn wndproc(
                         let metrics = renderer.metrics();
                         let cells = grid_cells(app.client_width, app.client_height, &metrics);
                         let _ = renderer.resize(app.client_width as f32, app.client_height as f32, cells);
+                        // Keep the emulation pane and the ConPTY in step with
+                        // the window (Task 7 left the pane at 80x24).
+                        if let Some(pane) = app.pane.as_mut() {
+                            pane.resize(cells.0, cells.1);
+                        }
+                        if let Some(pty) = app.pty.as_ref() {
+                            let _ = pty.resize(cells.0 as u16, cells.1 as u16);
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, true);
                     }
                     return LRESULT(0);
@@ -80,8 +92,76 @@ pub unsafe extern "system" fn wndproc(
                     }
                     return LRESULT(0);
                 }
-                // PTY reader-thread wake-ups: no-op placeholders (Task 15).
-                WM_APP_PTY_DATA | WM_APP_PTY_EXITED | WM_APP_FG_CHANGED => return LRESULT(0),
+                // Key down: map the virtual key + modifier state to bytes to
+                // write into the PTY, or to an app action. `focused = true` is
+                // a minimal default — the key event was targeted at this
+                // window — real focus semantics are Task 13's job.
+                WM_KEYDOWN => {
+                    let vk = wparam.0 as u16;
+                    // GetKeyState returns i16; the high bit (pressed) is set iff
+                    // the value is negative.
+                    let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+                    let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                    let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+                    match map_key(vk, ctrl, shift, alt, true) {
+                        KeyAction::PassThrough(bytes) => {
+                            if let Some(pty) = app.pty.as_ref() {
+                                let _ = pty.write(&bytes);
+                            }
+                        }
+                        // Task 15 wires these into the tab manager; log for now.
+                        KeyAction::App(action) => log::warn!("app action placeholder: {action:?}"),
+                        KeyAction::Ignore => {}
+                    }
+                    return LRESULT(0);
+                }
+                // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
+                // already handled; swallow it so characters are not doubled.
+                WM_CHAR => return LRESULT(0),
+                // PTY reader-thread wake-up: drain every chunk queued on the
+                // channel, feed it to the emulation pane, then write back any
+                // requests the emulation made to the PTY (e.g. the CPR reply
+                // `ESC[1;1R` answering cmd.exe's DSR query `ESC[6n`). Skipping
+                // the write-back hangs the shell at a blank prompt.
+                WM_APP_PTY_DATA => {
+                    if app.pane.is_some() && app.pty.is_some() {
+                        if let Some(rx) = app.pty_rx.as_ref() {
+                            loop {
+                                match rx.try_recv() {
+                                    Ok(PtyEvent::Data(chunk)) => {
+                                        if let Some(pane) = app.pane.as_mut() {
+                                            pane.feed(&chunk);
+                                        }
+                                    }
+                                    Ok(PtyEvent::Exited) => {
+                                        log::warn!("PTY child exited");
+                                        break;
+                                    }
+                                    Err(TryRecvError::Empty) => break,
+                                    Err(TryRecvError::Disconnected) => break,
+                                }
+                            }
+                        }
+                        if let (Some(pane), Some(pty)) = (app.pane.as_mut(), app.pty.as_ref()) {
+                            for text in pane.take_pty_writes() {
+                                let _ = pty.write(text.as_bytes());
+                            }
+                        }
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    return LRESULT(0);
+                }
+                // The child process exited (EOF on the output pipe). Task 15
+                // wires real tab-close semantics; drain the channel for now.
+                WM_APP_PTY_EXITED => {
+                    log::warn!("PTY exited (WM_APP_PTY_EXITED)");
+                    if let Some(rx) = app.pty_rx.as_ref() {
+                        while let Ok(_) = rx.try_recv() {}
+                    }
+                    return LRESULT(0);
+                }
+                // Focus-lost wake-up: Task 13.
+                WM_APP_FG_CHANGED => return LRESULT(0),
                 _ => {}
             }
         }
