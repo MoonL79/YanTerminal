@@ -48,7 +48,8 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-use crate::config::model::{Rgb, Theme};
+use crate::config::model::{Background, Rgb, Theme};
+use crate::terminal::background::BackgroundLayer;
 use crate::terminal::font::FontEngine;
 
 /// Number of buffers in the flip-model composition swap chain.
@@ -73,6 +74,8 @@ pub struct Renderer {
     font: FontEngine,
     /// Current theme; the fallback for any color the live palette does not carry.
     theme: Theme,
+    /// Synthesized background (solid color + optional image under one opacity).
+    background: BackgroundLayer,
     /// Swap-chain buffer size in pixels.
     size: (f32, f32),
 }
@@ -103,7 +106,16 @@ struct RunKey {
 impl Renderer {
     /// Build the entire Direct3D 11 + DXGI + DirectComposition + Direct2D
     /// pipeline for `hwnd`, sized to the window's current client area.
-    pub fn new(hwnd: HWND, font: &FontEngine, theme: &Theme) -> io::Result<Renderer> {
+    ///
+    /// `background` carries the background config (opacity + optional image);
+    /// the [`BackgroundLayer`] is built here because decoding the image needs
+    /// the live Direct2D device context.
+    pub fn new(
+        hwnd: HWND,
+        font: &FontEngine,
+        theme: &Theme,
+        background: &Background,
+    ) -> io::Result<Renderer> {
         // (px_w, px_h): physical client size the swap chain is created at.
         let (px_w, px_h) = client_size(hwnd)?;
 
@@ -171,6 +183,10 @@ impl Renderer {
         .map_err(to_io)?;
         let render_target: ID2D1RenderTarget = d2d_ctx.cast().map_err(to_io)?;
 
+        // Background synthesis: build now while the D2D context is at hand, so
+        // a configured image is decoded to a bitmap once (not per frame).
+        let background_layer = BackgroundLayer::load(background, theme.background, &d2d_ctx);
+
         Ok(Renderer {
             d2d_ctx,
             render_target,
@@ -185,6 +201,7 @@ impl Renderer {
                 metrics: font.metrics,
             },
             theme: theme.clone(),
+            background: background_layer,
             size: (px_w as f32, px_h as f32),
         })
     }
@@ -216,10 +233,14 @@ impl Renderer {
             unsafe { self.d2d_ctx.CreateBitmapFromDxgiSurface(&surface, None) }.map_err(to_io)?;
         unsafe { self.d2d_ctx.SetTarget(&bitmap) };
 
-        // Draw the frame.
-        let bg = color_f(self.theme.background, 1.0);
+        // Draw the frame. The surface is cleared to TRANSPARENT so the
+        // desktop shows through the window; the background layer then paints
+        // the solid fill + image at the unified opacity. Text / cursor drawn
+        // after are fully opaque.
+        let transparent = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
         unsafe { self.render_target.BeginDraw() };
-        unsafe { self.render_target.Clear(Some(&bg)) };
+        unsafe { self.render_target.Clear(Some(&transparent)) };
+        self.background.draw(&self.d2d_ctx, self.size);
 
         // Split the content: the grid iterator is consumed by run collection,
         // while colors, the cursor and the display offset are read after it.
@@ -274,9 +295,12 @@ impl Renderer {
         Ok(())
     }
 
-    /// Replace the theme used for fallback color resolution.
+    /// Replace the theme used for fallback color resolution and refresh the
+    /// background layer's base color (the theme background). The background
+    /// image and opacity are config-level and do not change with the theme.
     pub fn update_theme(&mut self, theme: &Theme) {
         self.theme = theme.clone();
+        self.background.color = theme.background;
     }
 
     /// The cell geometry the grid is laid out with.
@@ -329,8 +353,17 @@ fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize, display_offset: u
         let row = row as usize;
         let col = idx.point.column.0;
         let cell = &idx.cell;
-        // Wide-char spacers follow their wide glyph and carry no ink.
+        // Wide-char spacers follow their wide glyph and carry no ink, but they
+        // DO occupy a grid column: the wide glyph spans 2 cells. Fold the
+        // spacer column into the current run's extent WITHOUT appending a text
+        // character, so the run's draw width and background fill cover the full
+        // 2-cell span (and DirectWrite does not wrap the wide glyph's tail).
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            if let Some(run) = current.as_mut() {
+                if run.line == row && run.start_col + run.cols == col {
+                    run.cols += 1;
+                }
+            }
             continue;
         }
         let key = RunKey {
@@ -675,6 +708,28 @@ mod tests {
         assert_eq!(row_text(1).trim_end(), "row01");
         assert_eq!(row_text(2).trim_end(), "row02");
         assert_eq!(row_text(3).trim_end(), "row03");
+    }
+
+    #[test]
+    fn wide_char_spacer_folds_into_run_span() {
+        // "a公b" occupies 4 columns: the CJK glyph spans cols 1-2 (col 2 is the
+        // WIDE_CHAR_SPACER). The spacer must be folded into the run's span so
+        // the run stays contiguous across the wide glyph (before the fix the
+        // run split at every wide glyph and its draw width was 1 cell too
+        // small, letting DirectWrite wrap the glyph's tail onto the next line).
+        let mut pane = TerminalPane::new(10, 3, 100);
+        pane.feed("a公b".as_bytes());
+        let RenderableContent { display_iter, .. } = pane.content();
+        let lines = collect_all_runs(display_iter, 3, 0);
+        let runs = &lines[0];
+        // One contiguous run covers the whole row; the wide glyph must NOT
+        // split it into two runs.
+        assert_eq!(runs.len(), 1, "wide glyph must not split the run");
+        assert_eq!(runs[0].start_col, 0);
+        // 10 columns: 'a' + '公' (2 cols incl. spacer) + 'b' + 6 trailing
+        // default-colored empty cells.
+        assert_eq!(runs[0].cols, 10);
+        assert!(runs[0].text.starts_with("a公b"), "text was {:?}", runs[0].text);
     }
 
     #[test]

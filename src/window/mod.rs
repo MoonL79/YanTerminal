@@ -155,7 +155,7 @@ impl App {
         // WM_APP_PTY_DATA → feed → take_pty_writes → write (the loop wired in
         // the wndproc below).
         let font = FontEngine::new(&config.font)?;
-        let mut renderer = Renderer::new(hwnd, &font, &config.theme)?;
+        let mut renderer = Renderer::new(hwnd, &font, &config.theme, &config.background)?;
         let cells = grid_cells(app.client_width, app.client_height, &font.metrics);
         let (pty_tx, pty_rx) = mpsc::channel();
         let pty = Pty::spawn(
