@@ -69,6 +69,14 @@ impl TabMatrix {
     /// The tab id occupying `(row, col)`, or `None` when that cell is outside
     /// the populated grid.
     pub fn id_at(&self, row: usize, col: usize) -> Option<usize> {
+        // Strict bounds check against the grid before index math: an
+        // out-of-grid cell must never alias to a valid index. Without it,
+        // column-major `row == fixed` wraps into the next column's top
+        // (e.g. n=7/fixed=3, id_at(3,0) → idx 3, id 3 at (0,1)).
+        let (rows, cols) = self.dims();
+        if row >= rows || col >= cols {
+            return None;
+        }
         let idx = if self.row_major() {
             row * self.fixed + col
         } else {
@@ -193,6 +201,35 @@ mod tests {
         assert_eq!(m.position_of(3), Some((0, 1))); // col=3/3=1, row=3%3=0
         assert_eq!(m.position_of(6), Some((0, 2))); // col=6/3=2, row=0
         assert_eq!(m.id_at(2, 0), Some(2)); // row2 col0 → index 0*3+2=2
+    }
+
+    #[test]
+    fn column_major_down_at_column_bottom_returns_none() {
+        // Dock::Left, fixed=3, ids 0..6 → grid 3 rows × 3 cols; column 0
+        // holds ids 0,1,2 at rows 0,1,2. id 2 is the bottom of column 0, so
+        // Down must return None (no wrap into the next column's top).
+        let mut m = TabMatrix::new(Dock::Left, 3);
+        for id in 0..7 {
+            m.add(id);
+        }
+        assert_eq!(m.position_of(2), Some((2, 0)));
+        assert_eq!(m.navigate(2, MoveDir::Down), None); // bottom of column 0
+        assert_eq!(m.navigate(2, MoveDir::Up), Some(1)); // top of column 0
+        assert_eq!(m.navigate(1, MoveDir::Down), Some(2)); // mid-column Down still works
+        assert_eq!(m.navigate(5, MoveDir::Down), None); // bottom of column 1
+        assert_eq!(m.navigate(6, MoveDir::Down), None); // final partial column
+    }
+
+    #[test]
+    fn column_major_move_tab_down_at_column_bottom_is_noop() {
+        let mut m = TabMatrix::new(Dock::Left, 3);
+        for id in 0..7 {
+            m.add(id);
+        }
+        m.move_tab(2, MoveDir::Down); // bottom of column 0 → no-op
+        assert_eq!(m.order, vec![0, 1, 2, 3, 4, 5, 6]);
+        m.move_tab(1, MoveDir::Down); // mid-column Down still swaps
+        assert_eq!(m.order, vec![0, 2, 1, 3, 4, 5, 6]);
     }
 
     #[test]
