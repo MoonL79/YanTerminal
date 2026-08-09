@@ -8,12 +8,6 @@
 //! exits, the reader thread sends [`PtyEvent::Exited`] (and posts
 //! [`WM_APP_PTY_EXITED`]).
 //!
-//! ConPTY sessions are VT-enabled, so `cmd.exe` opens with a one-shot
-//! cursor-position query ([`DSR_QUERY`]) and blocks until it is answered.
-//! The reader thread replies with a cursor-position report so the shell
-//! reaches its prompt; a terminal emulator attached downstream (Task 15)
-//! answers any later queries through its own response path.
-//!
 //! [ConPTY]: https://learn.microsoft.com/en-us/windows/console/pseudoconsole
 
 use std::ffi::c_void;
@@ -21,9 +15,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::mpsc::Sender;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{
-    DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, HWND, LPARAM, WPARAM,
-};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::SECURITY_ATTRIBUTES;
 use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows::Win32::System::Console::{
@@ -32,7 +24,7 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW, STARTF_USESTDHANDLES,
     UpdateProcThreadAttribute, CREATE_UNICODE_ENVIRONMENT,
@@ -263,36 +255,12 @@ impl Pty {
             let child = OwnedHandle::from_raw_handle(process_info.hProcess.0);
             let pid = process_info.dwProcessId;
 
-            // The reader thread answers cmd.exe's one-shot cursor-position
-            // query, which needs its own write handle to the input pipe. The
-            // handle is duplicated so the `Pty`'s `writer` and the reader
-            // thread's response handle can be closed independently.
-            let mut reader_writer_handle = HANDLE::default();
-            if let Err(e) = DuplicateHandle(
-                GetCurrentProcess(),
-                HANDLE(input_write.as_raw_handle()),
-                GetCurrentProcess(),
-                &mut reader_writer_handle,
-                0,
-                false,
-                DUPLICATE_SAME_ACCESS,
-            ) {
-                ClosePseudoConsole(hpc);
-                return Err(to_io(e));
-            }
-            let reader_writer = OwnedHandle::from_raw_handle(reader_writer_handle.0);
-
             // 6. Reader thread: drain output_read, forward data on the channel
             //    and wake the UI thread. `output_read` is moved into the thread
             //    and closes when the thread ends.
             let hwnd = SendHwnd(hwnd);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
-                // Track a possible partial prefix of the cursor-position query
-                // across reads, and answer it once (see `try_respond_to_dsr`).
-                let mut pending = [0u8; 3];
-                let mut pending_len = 0usize;
-                let mut dsr_answered = false;
                 loop {
                     let mut n: u32 = 0;
                     let read_result = ReadFile(
@@ -304,16 +272,7 @@ impl Pty {
                     match read_result {
                         // Data received: forward it and poke the UI.
                         Ok(()) if n > 0 => {
-                            let n = n as usize;
-                            if !dsr_answered {
-                                dsr_answered = try_respond_to_dsr(
-                                    HANDLE(reader_writer.as_raw_handle()),
-                                    &mut pending,
-                                    &mut pending_len,
-                                    &buf[..n],
-                                );
-                            }
-                            let chunk = buf[..n].to_vec();
+                            let chunk = buf[..n as usize].to_vec();
                             if tx.send(PtyEvent::Data(chunk)).is_err() {
                                 break; // receiver gone
                             }
@@ -405,55 +364,6 @@ fn to_io(e: windows::core::Error) -> std::io::Error {
     std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF)
 }
 
-/// The cursor-position query (`ESC [ 6 n`, "Device Status Report" arg 6) that
-/// `cmd.exe` sends once on startup, and the cursor-position report answering
-/// it. The cursor starts at row 1, column 1 in a fresh console.
-const DSR_QUERY: &[u8] = b"\x1b[6n";
-const DSR_REPLY: &[u8] = b"\x1b[1;1R";
-
-/// Detect the one-shot `cmd.exe` cursor-position query in the PTY output and
-/// answer it by writing a cursor-position report back into the input pipe.
-///
-/// ConPTY sessions are always VT-enabled, so `cmd.exe` opens with a query for
-/// the cursor position and blocks until it gets a reply — without one it never
-/// reaches its prompt and ignores all input. Real terminal emulators answer
-/// this from their emulation engine; when the `Pty` is used standalone (as the
-/// Task 4 integration test does) the reader thread must answer it.
-///
-/// `pending`/`pending_len` carry a possible partial prefix of the query across
-/// reads. Returns `true` once the reply has been written.
-fn try_respond_to_dsr(
-    writer: HANDLE,
-    pending: &mut [u8; 3],
-    pending_len: &mut usize,
-    chunk: &[u8],
-) -> bool {
-    let mut combined = Vec::with_capacity(*pending_len + chunk.len());
-    combined.extend_from_slice(&pending[..*pending_len]);
-    combined.extend_from_slice(chunk);
-
-    if find_dsr(&combined).is_some() {
-        let mut written: u32 = 0;
-        unsafe {
-            let _ = WriteFile(writer, Some(DSR_REPLY), Some(&mut written), None);
-        }
-        true
-    } else {
-        // No query yet; retain only a possible trailing prefix of it so a
-        // query split across reads is still caught.
-        let keep = combined.len().min(pending.len());
-        let start = combined.len() - keep;
-        pending.copy_from_slice(&combined[start..]);
-        *pending_len = keep;
-        false
-    }
-}
-
-/// Index of the 4-byte cursor-position query in `data`, if present.
-fn find_dsr(data: &[u8]) -> Option<usize> {
-    data.windows(DSR_QUERY.len()).position(|w| w == DSR_QUERY)
-}
-
 /// Build a Windows command line from a program path and its arguments.
 ///
 /// The program token is wrapped in quotes when it contains whitespace (this is
@@ -536,6 +446,13 @@ mod tests {
         while out.find("hello-from-pty").is_none() && std::time::Instant::now() < deadline {
             match rx.recv_timeout(std::time::Duration::from_millis(200)) {
                 Ok(PtyEvent::Data(b)) => {
+                    // ConPTY sessions are VT-enabled, so cmd.exe opens with a
+                    // cursor-position query (ESC[6n) and blocks until answered.
+                    // The emulation layer (Task 15) answers these; this test
+                    // drives the Pty raw, so reply with the starting position.
+                    if b.windows(4).any(|w| w == b"\x1b[6n") {
+                        pty.write(b"\x1b[1;1R").ok();
+                    }
                     out.push_str(&String::from_utf8_lossy(&b));
                 }
                 Ok(PtyEvent::Exited) => break,
