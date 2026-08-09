@@ -111,13 +111,19 @@ impl TabManager {
         Ok(mgr)
     }
 
-    /// Apply a new terminal grid size: resize the active pane and active PTY.
+    /// Apply a new terminal grid size: resize EVERY tab's pane and PTY.
+    ///
+    /// A background tab switched to after a zoom / window-resize must keep a
+    /// correct grid — if only the active tab were resized, the shell in a
+    /// background tab would wrap at the old width and its content would render
+    /// at the wrong size when focused. Early-returns when the size is
+    /// unchanged (the common no-op path on every `WM_SIZE` / zoom tick).
     pub fn set_cells(&mut self, cols: usize, rows: usize) {
         if self.cells == (cols, rows) {
             return;
         }
         self.cells = (cols, rows);
-        if let Some(tab) = self.active_mut() {
+        for tab in self.tab_map.values_mut() {
             tab.pane.resize(cols, rows);
             let _ = tab.pty.resize(cols as u16, rows as u16);
         }

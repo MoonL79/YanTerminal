@@ -229,26 +229,17 @@ impl Renderer {
         })
     }
 
-    /// Render one frame of `content` into the swap chain.
+    /// Begin a frame: acquire the swap-chain back buffer, bind it as the D2D
+    /// target, clear it, and paint the background layer. The caller then draws
+    /// the terminal text ([`Self::render_terminal`]) and the tab bar
+    /// ([`Self::draw_tab_bar`]), then calls [`Self::end_frame`].
     ///
-    /// `cells` is the grid size `(columns, screen_lines)`; it bounds how many
-    /// rows are drawn (rows past the pane's own screen lines simply have no
-    /// runs, leaving the cleared background).
-    ///
-    /// The content is taken **by value**: `RenderableContent::display_iter` is a
-    /// `GridIterator` that is neither `Clone` nor `Copy`, so it can only be
-    /// consumed by moving it out of the struct. This is a necessary deviation
-    /// from the brief's `&RenderableContent` sketch — the field is destructured
-    /// up front and only the iterator is consumed; `colors`/`cursor` are read
-    /// afterward.
-    pub fn render(
-        &mut self,
-        content: RenderableContent<'_>,
-        cells: (usize, usize),
-        terminal_rect: (f32, f32, f32, f32),
-    ) -> io::Result<()> {
-        let (_, rows) = cells;
-
+    /// ONE frame carries BOTH the terminal and the tab bar. The previous
+    /// implementation presented after `render()` and again after
+    /// `draw_tab_bar()` — two `GetBuffer(0)`/`BeginDraw`/`EndDraw`/`Present`
+    /// cycles per `WM_PAINT` — which with a 2-buffer flip chain left the bar's
+    /// buffer (whose terminal area was never freshly painted) on screen.
+    pub fn begin_frame(&mut self) -> io::Result<()> {
         // Swap-chain back buffer -> D2D bitmap target.
         let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
         let surface: IDXGISurface =
@@ -257,14 +248,37 @@ impl Renderer {
             unsafe { self.d2d_ctx.CreateBitmapFromDxgiSurface(&surface, None) }.map_err(to_io)?;
         unsafe { self.d2d_ctx.SetTarget(&bitmap) };
 
-        // Draw the frame. The surface is cleared to TRANSPARENT so the
-        // desktop shows through the window; the background layer then paints
-        // the solid fill + image at the unified opacity. Text / cursor drawn
-        // after are fully opaque.
+        // The surface is cleared to TRANSPARENT so the desktop shows through
+        // the window; the background layer then paints the solid fill + image
+        // at the unified opacity. Text / cursor drawn after are fully opaque.
         let transparent = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 };
         unsafe { self.render_target.BeginDraw() };
         unsafe { self.render_target.Clear(Some(&transparent)) };
         self.background.draw(&self.d2d_ctx, self.size);
+        Ok(())
+    }
+
+    /// Draw the terminal text of `content` into the current frame, clipped and
+    /// translated to `terminal_rect`.
+    ///
+    /// Call between [`Self::begin_frame`] and [`Self::end_frame`]. `cells` is
+    /// the grid size `(columns, screen_lines)`; it bounds how many rows are
+    /// drawn (rows past the pane's own screen lines simply have no runs,
+    /// leaving the cleared background).
+    ///
+    /// The content is taken **by value**: `RenderableContent::display_iter` is
+    /// a `GridIterator` that is neither `Clone` nor `Copy`, so it can only be
+    /// consumed by moving it out of the struct. This is a necessary deviation
+    /// from the brief's `&RenderableContent` sketch — the field is destructured
+    /// up front and only the iterator is consumed; `colors`/`cursor` are read
+    /// afterward.
+    pub fn render_terminal(
+        &mut self,
+        content: RenderableContent<'_>,
+        cells: (usize, usize),
+        terminal_rect: (f32, f32, f32, f32),
+    ) -> io::Result<()> {
+        let (_, rows) = cells;
 
         // Clip the terminal text to the terminal rect and translate the render
         // target by its origin, so `draw_run`/`draw_cursor`'s absolute
@@ -325,17 +339,13 @@ impl Renderer {
             self.render_target.PopAxisAlignedClip();
         }
 
-        let _ = unsafe { self.render_target.EndDraw(None, None) };
-        // Release the D2D reference to the swap-chain buffer before it flips.
-        unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
-        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
-
         Ok(())
     }
 
-    /// Draw the tab bar into the swap chain (absolute client coordinates).
+    /// Draw the tab bar into the current frame (absolute client coordinates).
     ///
-    /// Called AFTER [`Self::render`] in `WM_PAINT`: the terminal text was
+    /// Called AFTER [`Self::render_terminal`] in the frame sequence (between
+    /// [`Self::begin_frame`] and [`Self::end_frame`]): the terminal text was
     /// clipped to the terminal rect, and this fills the dock-edge strip with
     /// the tab-bar background and paints each tab's cell (active/inactive fill,
     /// title, close "×"). The swap-chain buffer remains full-client.
@@ -345,14 +355,6 @@ impl Renderer {
         theme: &Theme,
         cells: &[TabBarCell],
     ) -> io::Result<()> {
-        let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
-        let surface: IDXGISurface =
-            unsafe { swap_chain.GetBuffer::<IDXGISurface>(0) }.map_err(to_io)?;
-        let bitmap: ID2D1Bitmap1 =
-            unsafe { self.d2d_ctx.CreateBitmapFromDxgiSurface(&surface, None) }.map_err(to_io)?;
-        unsafe { self.d2d_ctx.SetTarget(&bitmap) };
-        unsafe { self.render_target.BeginDraw() };
-
         // The whole bar strip: the inactive background tiles empty cells too.
         let (bx, by, bw, bh) = rect;
         let bar_brush: ID2D1SolidColorBrush = unsafe {
@@ -416,10 +418,18 @@ impl Renderer {
             }
         }
 
-        let _ = unsafe { self.render_target.EndDraw(None, None) };
-        unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
-        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+        Ok(())
+    }
 
+    /// End a frame begun with [`Self::begin_frame`]: end the D2D drawing
+    /// batch, release the swap-chain buffer reference, and present. The target
+    /// is released BEFORE the present so the back buffer can flip.
+    pub fn end_frame(&mut self) -> io::Result<()> {
+        let _ = unsafe { self.render_target.EndDraw(None, None) };
+        // Release the D2D reference to the swap-chain buffer before it flips.
+        unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
+        let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
+        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
         Ok(())
     }
 

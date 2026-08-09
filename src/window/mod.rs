@@ -203,19 +203,25 @@ impl App {
         app.relayout();
         let (tab_rect, terminal_rect) = app.terminal_layout();
         let cells = app.terminal_cells();
-        if let (Some(renderer), Some(pane)) = (app.renderer.as_mut(), app.manager.active_pane()) {
-            let _ = renderer.render(pane.content(), cells, terminal_rect);
-        }
-        let items = app.manager.tab_bar_items();
-        let bar_cells = tab_cells(
-            &items,
-            app.manager.matrix.dock,
-            app.manager.matrix.dims(),
-            app.manager.matrix.fixed,
-            tab_rect,
-        );
+        // One frame carries both the terminal text and the tab bar, exactly as
+        // WM_PAINT does (begin_frame / render_terminal / draw_tab_bar /
+        // end_frame). The pane starts empty; the shell's prompt arrives
+        // asynchronously via WM_APP_PTY_DATA → on_data.
         if let Some(renderer) = app.renderer.as_mut() {
+            let _ = renderer.begin_frame();
+            if let Some(pane) = app.manager.active_pane() {
+                let _ = renderer.render_terminal(pane.content(), cells, terminal_rect);
+            }
+            let items = app.manager.tab_bar_items();
+            let bar_cells = tab_cells(
+                &items,
+                app.manager.matrix.dock,
+                app.manager.matrix.dims(),
+                app.manager.matrix.fixed,
+                tab_rect,
+            );
             let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
+            let _ = renderer.end_frame();
         }
 
         // WndProc -> App wiring. The pointer registered here stays valid for

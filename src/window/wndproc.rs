@@ -114,10 +114,10 @@ pub unsafe extern "system" fn wndproc(
                     return LRESULT(0);
                 }
                 // Validate the client area (the swap chain owns the pixels),
-                // then re-render the active pane and the tab bar into the
-                // DirectComposition surface. When every tab is closed (the last
-                // one hides the window, which is mid-collapse), a blank pane
-                // keeps the terminal area from showing a stale frame.
+                // then render ONE frame carrying the active pane (or a blank
+                // pane when every tab is closed — the last one hides the
+                // window, which is mid-collapse) and the tab bar into the
+                // DirectComposition surface.
                 WM_PAINT => {
                     let mut ps = PAINTSTRUCT::default();
                     let hdc = BeginPaint(hwnd, &mut ps);
@@ -127,13 +127,14 @@ pub unsafe extern "system" fn wndproc(
                     let (tab_rect, terminal_rect) = app.terminal_layout();
                     let cells = app.terminal_cells();
                     if let Some(renderer) = app.renderer.as_mut() {
+                        let _ = renderer.begin_frame();
                         match app.manager.active_pane() {
                             Some(pane) => {
-                                let _ = renderer.render(pane.content(), cells, terminal_rect);
+                                let _ = renderer.render_terminal(pane.content(), cells, terminal_rect);
                             }
                             None => {
                                 let blank = TerminalPane::new(cells.0, cells.1, 0);
-                                let _ = renderer.render(blank.content(), cells, terminal_rect);
+                                let _ = renderer.render_terminal(blank.content(), cells, terminal_rect);
                             }
                         }
                         let items = app.manager.tab_bar_items();
@@ -145,6 +146,7 @@ pub unsafe extern "system" fn wndproc(
                             tab_rect,
                         );
                         let _ = renderer.draw_tab_bar(tab_rect, &app.theme, &bar_cells);
+                        let _ = renderer.end_frame();
                     }
                     return LRESULT(0);
                 }
@@ -193,7 +195,7 @@ pub unsafe extern "system" fn wndproc(
                 WM_LBUTTONDOWN => {
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
-                    let (tab_rect, _terminal_rect) = app.terminal_layout();
+                    let (tab_rect, terminal_rect) = app.terminal_layout();
                     let on_bar = tab_index_at(
                         (x, y),
                         app.manager.matrix.dock,
@@ -226,12 +228,20 @@ pub unsafe extern "system" fn wndproc(
                         let _ = InvalidateRect(Some(hwnd), None, true);
                         return LRESULT(0);
                     }
-                    // Terminal selection.
+                    // Terminal selection. Positions are stored RELATIVE to the
+                    // terminal-rect origin: the grid starts at that origin (the
+                    // renderer translates text by it), so `cell_at`'s
+                    // `py / cell_height, px / cell_width` client-pixel math is
+                    // only correct after subtracting `(rx, ry)`. Top/Left docks
+                    // have a non-zero origin (the bar occupies the dock edge);
+                    // Bottom/Right are 0 and unaffected.
+                    let ox = terminal_rect.0;
+                    let oy = terminal_rect.1;
                     if let Some(renderer) = app.renderer.as_ref() {
                         app.mouse.metrics = renderer.metrics();
                     }
-                    app.mouse.origin = (x, y);
-                    app.mouse.current = (x, y);
+                    app.mouse.origin = (x - ox, y - oy);
+                    app.mouse.current = (x - ox, y - oy);
                     app.mouse.selecting = true;
                     if let Some(tab) = app.manager.active_mut() {
                         tab.pane.clear_selection();
@@ -273,7 +283,10 @@ pub unsafe extern "system" fn wndproc(
                         return LRESULT(0);
                     }
                     if app.mouse.selecting {
-                        app.mouse.current = (x, y);
+                        // Same terminal-rect origin subtraction as WM_LBUTTONDOWN
+                        // so the drag range stays aligned with the grid.
+                        let (_tab_rect, terminal_rect) = app.terminal_layout();
+                        app.mouse.current = (x - terminal_rect.0, y - terminal_rect.1);
                         let cols = app.terminal_cells().0;
                         if let Some((start, end)) = app.mouse.selection_range(cols) {
                             if let Some(tab) = app.manager.active_mut() {
@@ -297,7 +310,11 @@ pub unsafe extern "system" fn wndproc(
                     }
                     let x = (lparam.0 & 0xFFFF) as i32 as f32;
                     let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
-                    app.mouse.current = (x, y);
+                    // Terminal-rect origin subtraction, consistent with the
+                    // press/drag, so `is_drag` and the final selection use the
+                    // same grid-aligned coordinates as the anchor.
+                    let (_tab_rect, terminal_rect) = app.terminal_layout();
+                    app.mouse.current = (x - terminal_rect.0, y - terminal_rect.1);
                     let cols = app.terminal_cells().0;
                     if app.mouse.is_drag(cols) {
                         if let Some((start, end)) = app.mouse.selection_range(cols) {
