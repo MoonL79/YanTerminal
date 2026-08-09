@@ -5,10 +5,12 @@
 //! (Task 7) replaces the flat black `WM_PAINT` fill, and the dropdown / tab
 //! behavior drives this window.
 
+pub mod drop_down;
 pub mod wndproc;
 
 use std::io;
 use std::sync::mpsc;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
@@ -17,12 +19,13 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW,
+    CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW, SetTimer,
     SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage, GWLP_USERDATA, MSG, SPI_GETWORKAREA,
     WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
+use self::drop_down::DropDown;
 use crate::config::model::Config;
 use crate::terminal::emulation::TerminalPane;
 use crate::terminal::font::{FontEngine, TextMetrics};
@@ -31,9 +34,6 @@ use crate::terminal::renderer::Renderer;
 
 /// Window class name for the application's single top-level window.
 const CLASS_NAME: &str = "YanTerminalWindow";
-
-/// Initial window height as a fraction of the primary work area's height.
-const HEIGHT_RATIO: f64 = 0.45;
 
 /// The application's frameless topmost window and message loop.
 pub struct App {
@@ -57,6 +57,9 @@ pub struct App {
     /// Receiver side of the PTY reader-thread channel, drained on every
     /// `WM_APP_PTY_DATA` wake-up.
     pty_rx: Option<mpsc::Receiver<PtyEvent>>,
+    /// Drop-down dock / slide-animation state (Task 12). A plain value: it
+    /// holds no Win32 handles, so it moves with the `App` freely.
+    dropdown: DropDown,
 }
 
 impl App {
@@ -93,8 +96,12 @@ impl App {
             return Err(io::Error::last_os_error());
         }
 
-        // Initial geometry: full work-area width, ~45% of its height, at the
-        // top of the primary monitor.
+        // Initial geometry: the drop-down's fully-expanded rectangle on the
+        // primary work area (full width for Top/Bottom docks at ~45% height,
+        // full height for Left/Right docks at ~45% width). The window is
+        // created visible at this target; the WM_TIMER slide (8 ms) animates
+        // it in from the dock edge. Task 13 replaces the primary-work-area
+        // query with per-monitor tracking.
         let mut work_area = RECT::default();
         unsafe {
             SystemParametersInfoW(
@@ -105,10 +112,13 @@ impl App {
             )
             .map_err(to_io)?;
         }
-        let x = work_area.left;
-        let y = work_area.top;
-        let width = work_area.right - work_area.left;
-        let height = ((work_area.bottom - work_area.top) as f64 * HEIGHT_RATIO) as i32;
+        let dropdown = DropDown::new(config.tab_dock);
+        let (x, y, width, height) = dropdown.target_rect((
+            work_area.left,
+            work_area.top,
+            work_area.right - work_area.left,
+            work_area.bottom - work_area.top,
+        ));
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -128,6 +138,13 @@ impl App {
         }
         .map_err(to_io)?;
 
+        // Drop-down slide timer: 8 ms ticks drive the in/out animation
+        // (WM_TIMER below). The message loop blocks on GetMessageW when idle,
+        // so the animation must run on the timer, not on loop-iteration work.
+        unsafe {
+            let _ = SetTimer(Some(hwnd), 1, 8, None);
+        }
+
         let mut app = App {
             hwnd,
             running: true,
@@ -137,6 +154,7 @@ impl App {
             pane: None,
             pty: None,
             pty_rx: None,
+            dropdown,
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -195,6 +213,10 @@ impl App {
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *mut App as isize);
         }
+        // Restart the launch slide: App::new's renderer/PTY setup consumed a
+        // chunk of anim_ms, so without this the drop-down would start its
+        // first animation mid-way.
+        self.dropdown.anim_start = Instant::now();
         let mut msg = MSG::default();
         while self.running {
             let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };

@@ -7,13 +7,17 @@
 //! fall through to [`DefWindowProcW`].
 
 use std::sync::mpsc::TryRecvError;
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, VK_CONTROL, VK_F12, VK_MENU, VK_SHIFT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER, GWLP_USERDATA,
-    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SIZE,
+    DefWindowProcW, GetWindowLongPtrW, KillTimer, SetWindowPos, SystemParametersInfoW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SPI_GETWORKAREA, GWLP_USERDATA,
+    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
 };
 
 use super::{grid_cells, App};
@@ -34,6 +38,8 @@ pub unsafe extern "system" fn wndproc(
             match msg {
                 // The user (or the system) closed the window: exit the loop.
                 WM_DESTROY => {
+                    // Stop the drop-down slide timer before tearing down.
+                    let _ = KillTimer(Some(hwnd), 1);
                     app.running = false;
                     return LRESULT(0);
                 }
@@ -74,6 +80,44 @@ pub unsafe extern "system" fn wndproc(
                     );
                     return LRESULT(0);
                 }
+                // 8 ms drop-down slide tick (timer ID 1, set in App::new).
+                // Query the primary work area (Task 13 replaces this with
+                // per-monitor tracking), interpolate the window rectangle, and
+                // move the window. SWP_HIDEWINDOW hides it once a collapse
+                // finishes; during the slide it stays shown (SWP_SHOWWINDOW).
+                WM_TIMER => {
+                    if wparam.0 == 1 {
+                        let mut wa = RECT::default();
+                        // The wndproc body runs inside the `unsafe` block that
+                        // dereferences `app`, so this call needs no nested block.
+                        let _ = SystemParametersInfoW(
+                            SPI_GETWORKAREA,
+                            0,
+                            Some(&mut wa as *mut RECT as *mut core::ffi::c_void),
+                            Default::default(),
+                        );
+                        let now = Instant::now();
+                        let r = app.dropdown.current_rect(
+                            (wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top),
+                            now,
+                        );
+                        let flags = if app.dropdown.collapsed(now) {
+                            SWP_HIDEWINDOW
+                        } else {
+                            SWP_SHOWWINDOW
+                        };
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            r.0,
+                            r.1,
+                            r.2,
+                            r.3,
+                            SWP_NOZORDER | SWP_NOACTIVATE | flags,
+                        );
+                    }
+                    return LRESULT(0);
+                }
                 // Validate the client area (the swap chain owns the pixels),
                 // then re-render the pane into the DirectComposition surface.
                 WM_PAINT => {
@@ -98,6 +142,14 @@ pub unsafe extern "system" fn wndproc(
                 // window — real focus semantics are Task 13's job.
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
+                    // F12 toggles the drop-down. Placeholder: Task 13 replaces
+                    // this with the global hotkey (and owns multiscreen/focus).
+                    // Intercepted before map_key, which would otherwise pass
+                    // F12 through as a function-key VT sequence.
+                    if vk == VK_F12.0 {
+                        app.dropdown.toggle();
+                        return LRESULT(0);
+                    }
                     // GetKeyState returns i16; the high bit (pressed) is set iff
                     // the value is negative.
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
