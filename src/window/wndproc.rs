@@ -11,13 +11,11 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VK_CONTROL, VK_F12, VK_MENU, VK_SHIFT,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetWindowLongPtrW, KillTimer, SetWindowPos, SystemParametersInfoW,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, SPI_GETWORKAREA, GWLP_USERDATA,
-    WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
+    DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, SetWindowPos,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR,
+    WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
 };
 
 use super::{grid_cells, App};
@@ -38,8 +36,10 @@ pub unsafe extern "system" fn wndproc(
             match msg {
                 // The user (or the system) closed the window: exit the loop.
                 WM_DESTROY => {
-                    // Stop the drop-down slide timer before tearing down.
+                    // Stop the drop-down slide timer and release the global
+                    // F12 hotkey before tearing down.
                     let _ = KillTimer(Some(hwnd), 1);
+                    super::hotkey::unregister_hotkey(hwnd, super::hotkey::HOTKEY_ID);
                     app.running = false;
                     return LRESULT(0);
                 }
@@ -81,26 +81,17 @@ pub unsafe extern "system" fn wndproc(
                     return LRESULT(0);
                 }
                 // 8 ms drop-down slide tick (timer ID 1, set in App::new).
-                // Query the primary work area (Task 13 replaces this with
-                // per-monitor tracking), interpolate the window rectangle, and
-                // move the window. SWP_HIDEWINDOW hides it once a collapse
-                // finishes; during the slide it stays shown (SWP_SHOWWINDOW).
+                // Interpolate the window rectangle within the work area of the
+                // monitor the window is currently on, and move the window.
+                // SWP_HIDEWINDOW hides it once a collapse finishes; during the
+                // slide it stays shown (SWP_SHOWWINDOW).
                 WM_TIMER => {
                     if wparam.0 == 1 {
-                        let mut wa = RECT::default();
-                        // The wndproc body runs inside the `unsafe` block that
-                        // dereferences `app`, so this call needs no nested block.
-                        let _ = SystemParametersInfoW(
-                            SPI_GETWORKAREA,
-                            0,
-                            Some(&mut wa as *mut RECT as *mut core::ffi::c_void),
-                            Default::default(),
+                        let wa = super::hotkey::monitor_work_area(
+                            super::hotkey::window_monitor_id(app.hwnd),
                         );
                         let now = Instant::now();
-                        let r = app.dropdown.current_rect(
-                            (wa.left, wa.top, wa.right - wa.left, wa.bottom - wa.top),
-                            now,
-                        );
+                        let r = app.dropdown.current_rect(wa, now);
                         let flags = if app.dropdown.collapsed(now) {
                             SWP_HIDEWINDOW
                         } else {
@@ -139,17 +130,11 @@ pub unsafe extern "system" fn wndproc(
                 // Key down: map the virtual key + modifier state to bytes to
                 // write into the PTY, or to an app action. `focused = true` is
                 // a minimal default — the key event was targeted at this
-                // window — real focus semantics are Task 13's job.
+                // window. F12 no longer appears here: it is a registered
+                // global hotkey (Task 13) delivered as WM_HOTKEY, so the
+                // system never sends us WM_KEYDOWN for it.
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
-                    // F12 toggles the drop-down. Placeholder: Task 13 replaces
-                    // this with the global hotkey (and owns multiscreen/focus).
-                    // Intercepted before map_key, which would otherwise pass
-                    // F12 through as a function-key VT sequence.
-                    if vk == VK_F12.0 {
-                        app.dropdown.toggle();
-                        return LRESULT(0);
-                    }
                     // GetKeyState returns i16; the high bit (pressed) is set iff
                     // the value is negative.
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -170,6 +155,25 @@ pub unsafe extern "system" fn wndproc(
                 // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
                 // already handled; swallow it so characters are not doubled.
                 WM_CHAR => return LRESULT(0),
+                // Global F12 hotkey (registered in App::run). When about to
+                // EXPAND (window currently hidden), teleport to the target
+                // monitor first — the mouse's screen (follow_mouse_screen) or
+                // the configured default_screen — then toggle. A collapse
+                // stays in place on its current monitor.
+                WM_HOTKEY => {
+                    if wparam.0 as i32 == super::hotkey::HOTKEY_ID {
+                        if !app.dropdown.visible {
+                            let id = if app.display.follow_mouse_screen {
+                                super::hotkey::mouse_monitor_id()
+                            } else {
+                                super::hotkey::monitor_by_index(app.display.default_screen)
+                            };
+                            super::hotkey::set_window_to_monitor(hwnd, id);
+                        }
+                        app.dropdown.toggle();
+                    }
+                    return LRESULT(0);
+                }
                 // PTY reader-thread wake-up: drain every chunk queued on the
                 // channel, feed it to the emulation pane, then write back any
                 // requests the emulation made to the PTY (e.g. the CPR reply
@@ -212,8 +216,33 @@ pub unsafe extern "system" fn wndproc(
                     }
                     return LRESULT(0);
                 }
-                // Focus-lost wake-up: Task 13.
-                WM_APP_FG_CHANGED => return LRESULT(0),
+                // Focus-lost wake-up (WinEvent hook → PostMessage). Retract
+                // per the configured scope. The `&& app.dropdown.visible`
+                // guard is essential: FG_CHANGED fires even when the window is
+                // already hidden, and toggling a hidden window would re-expand
+                // it. A null foreground (desktop / no window) is treated as
+                // same-monitor, which under CurrentMonitor scope is a no-op
+                // when the window is on the same monitor.
+                WM_APP_FG_CHANGED => {
+                    let fg = GetForegroundWindow();
+                    let fg_is_self = fg == app.hwnd;
+                    let term_mon = super::hotkey::window_monitor_id(app.hwnd);
+                    let fg_mon = if fg.0.is_null() {
+                        Some(term_mon)
+                    } else {
+                        Some(super::hotkey::window_monitor_id(fg))
+                    };
+                    let decision = crate::window::focus::decide_retract(
+                        app.behavior.focus_lost_scope,
+                        fg_is_self,
+                        Some(term_mon),
+                        fg_mon,
+                    );
+                    if decision == crate::window::focus::Retract::Retract && app.dropdown.visible {
+                        app.dropdown.toggle();
+                    }
+                    return LRESULT(0);
+                }
                 _ => {}
             }
         }

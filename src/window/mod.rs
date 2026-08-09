@@ -6,6 +6,8 @@
 //! behavior drives this window.
 
 pub mod drop_down;
+pub mod focus;
+pub mod hotkey;
 pub mod wndproc;
 
 use std::io;
@@ -15,18 +17,20 @@ use std::time::Instant;
 use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, SystemParametersInfoW, TranslateMessage, GWLP_USERDATA, MSG, SPI_GETWORKAREA,
-    WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+    GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
 use self::drop_down::DropDown;
-use crate::config::model::Config;
+use crate::config::model::{Behavior, Config, Display};
 use crate::terminal::emulation::TerminalPane;
 use crate::terminal::font::{FontEngine, TextMetrics};
 use crate::terminal::pty::{Pty, PtyEvent};
@@ -60,6 +64,10 @@ pub struct App {
     /// Drop-down dock / slide-animation state (Task 12). A plain value: it
     /// holds no Win32 handles, so it moves with the `App` freely.
     dropdown: DropDown,
+    /// Focus-lost behavior (Task 13): whether to auto-retract and the scope.
+    behavior: Behavior,
+    /// Display / monitor selection (Task 13): follow-mouse vs default screen.
+    display: Display,
 }
 
 impl App {
@@ -97,28 +105,21 @@ impl App {
         }
 
         // Initial geometry: the drop-down's fully-expanded rectangle on the
-        // primary work area (full width for Top/Bottom docks at ~45% height,
-        // full height for Left/Right docks at ~45% width). The window is
-        // created visible at this target; the WM_TIMER slide (8 ms) animates
-        // it in from the dock edge. Task 13 replaces the primary-work-area
-        // query with per-monitor tracking.
-        let mut work_area = RECT::default();
-        unsafe {
-            SystemParametersInfoW(
-                SPI_GETWORKAREA,
-                0,
-                Some(&mut work_area as *mut RECT as *mut core::ffi::c_void),
-                Default::default(),
-            )
-            .map_err(to_io)?;
-        }
+        // launch monitor's work area (full width for Top/Bottom docks at ~45%
+        // height, full height for Left/Right docks at ~45% width). The window
+        // is created visible at this target; the WM_TIMER slide (8 ms)
+        // animates it in from the dock edge. Task 13 selects the monitor by
+        // the same rule WM_HOTKEY uses: the mouse's screen when
+        // follow_mouse_screen, else the configured default_screen. All of
+        // these Win32 calls work before any window exists.
         let dropdown = DropDown::new(config.tab_dock);
-        let (x, y, width, height) = dropdown.target_rect((
-            work_area.left,
-            work_area.top,
-            work_area.right - work_area.left,
-            work_area.bottom - work_area.top,
-        ));
+        let start_id = if config.display.follow_mouse_screen {
+            hotkey::mouse_monitor_id()
+        } else {
+            hotkey::monitor_by_index(config.display.default_screen)
+        };
+        let wa = hotkey::monitor_work_area(start_id);
+        let (x, y, width, height) = dropdown.target_rect(wa);
 
         let hwnd = unsafe {
             CreateWindowExW(
@@ -155,6 +156,8 @@ impl App {
             pty: None,
             pty_rx: None,
             dropdown,
+            behavior: config.behavior.clone(),
+            display: config.display.clone(),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -213,6 +216,36 @@ impl App {
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, self as *mut App as isize);
         }
+        // Make the main hwnd reachable from the WinEvent hook, which runs on a
+        // system thread with no user-data parameter.
+        hotkey::set_hook_hwnd(self.hwnd);
+        // Register the global F12 hotkey. Failure (e.g. F12 already owned by
+        // another app) is non-fatal: log and continue, the user can rebind.
+        if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID) {
+            log::error!("failed to register F12 global hotkey: {e}");
+        }
+        // Listen for foreground changes so the drop-down auto-retracts when
+        // focus moves to another window on the same monitor (or anywhere, for
+        // Global scope). WINEVENT_OUTOFCONTEXT runs the callback on a system
+        // thread; the retract decision is made in the wndproc on this thread.
+        let fg_hook = if self.behavior.auto_hide_on_focus_lost {
+            unsafe {
+                SetWinEventHook(
+                    EVENT_SYSTEM_FOREGROUND,
+                    EVENT_SYSTEM_FOREGROUND,
+                    None,
+                    Some(hotkey::fg_hook),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT,
+                )
+            }
+        } else {
+            HWINEVENTHOOK::default()
+        };
+        if self.behavior.auto_hide_on_focus_lost && fg_hook.0.is_null() {
+            log::error!("SetWinEventHook failed: focus-lost auto-retract disabled");
+        }
         // Restart the launch slide: App::new's renderer/PTY setup consumed a
         // chunk of anim_ms, so without this the drop-down would start its
         // first animation mid-way.
@@ -227,6 +260,13 @@ impl App {
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            }
+        }
+        // Tear down the WinEvent hook. The hotkey is already released by the
+        // WM_DESTROY handler inside the loop.
+        if !fg_hook.0.is_null() {
+            unsafe {
+                let _ = UnhookWinEvent(fg_hook);
             }
         }
     }
@@ -260,6 +300,6 @@ pub(crate) fn grid_cells(px_w: i32, px_h: i32, metrics: &TextMetrics) -> (usize,
 /// Map a windows-rs error to a `std::io::Error`, extracting the Win32 error
 /// code from the low 16 bits of the HRESULT (all APIs used here report
 /// `HRESULT_FROM_WIN32`-encoded system errors).
-fn to_io(e: windows::core::Error) -> io::Error {
+pub(crate) fn to_io(e: windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error(e.code().0 & 0xFFFF)
 }
