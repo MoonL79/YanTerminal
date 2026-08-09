@@ -107,6 +107,9 @@ impl TerminalPane {
     /// Scroll the display; positive scrolls toward history (up), negative down.
     pub fn scroll_display(&mut self, lines: i32) {
         self.term.scroll_display(Scroll::Delta(lines));
+        // `Term::scroll_display` marks the term fully damaged when the display
+        // offset changes, so flag a redraw for the UI thread as well.
+        *self.needs_redraw.borrow_mut() = true;
     }
 
     /// Purge the scrollback history.
