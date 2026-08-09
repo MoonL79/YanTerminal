@@ -330,8 +330,8 @@ impl Renderer {
             rows,
         )?;
 
-        // Restore the transform (so the next frame's drawing starts identity)
-        // and pop the clip before EndDraw.
+        // Restore the identity transform and pop the clip so the next draw
+        // call starts clean (EndDraw happens in end_frame, after the tab bar).
         unsafe {
             self.render_target.SetTransform(&windows_numerics::Matrix3x2::identity());
         }

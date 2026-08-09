@@ -14,15 +14,19 @@ use crate::terminal::font::TextMetrics;
 
 /// Mouse drag state for text selection.
 ///
-/// Positions are CLIENT physical pixels (the `lparam` of mouse messages).
+/// Positions are terminal-area-relative physical pixels as stored by the
+/// wndproc (the mouse messages' client coordinates minus the terminal-rect
+/// origin), so for Top/Left docks the origin is not the client origin.
 /// `selecting` is `true` while the left button is held down.
 #[derive(Debug, Clone, Copy)]
 pub struct MouseState {
     /// Whether the left button is currently held down (drag in progress).
     pub selecting: bool,
-    /// Anchor position at left-button press, in client physical pixels.
+    /// Anchor position at left-button press, in terminal-area-relative
+    /// physical pixels.
     pub origin: (f32, f32),
-    /// Latest pointer position during the drag, in client physical pixels.
+    /// Latest pointer position during the drag, in terminal-area-relative
+    /// physical pixels.
     pub current: (f32, f32),
     /// Cell geometry used to convert pixels to grid cells.
     ///
@@ -44,7 +48,7 @@ impl Default for MouseState {
 }
 
 impl MouseState {
-    /// Convert a client-pixel position to a grid `(row, col)`.
+    /// Convert a terminal-area-relative pixel position to a grid `(row, col)`.
     ///
     /// Both axes are floored, so any pixel inside a cell maps to that cell.
     /// Row-major, matching the terminal grid's `row * cols + col` linear index.

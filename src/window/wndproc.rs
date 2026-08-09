@@ -454,9 +454,9 @@ pub unsafe extern "system" fn wndproc(
                 // per the configured scope. The `&& app.dropdown.visible`
                 // guard is essential: FG_CHANGED fires even when the window is
                 // already hidden, and toggling a hidden window would re-expand
-                // it. A null foreground (desktop / no window) is treated as
-                // same-monitor, which under CurrentMonitor scope is a no-op
-                // when the window is on the same monitor.
+                // it. A null foreground (desktop / no window) is treated as the
+                // terminal's own monitor, so under CurrentMonitor scope the
+                // window retracts (collapses) when it is on that monitor.
                 WM_APP_FG_CHANGED => {
                     let fg = GetForegroundWindow();
                     let fg_is_self = fg == app.hwnd;
