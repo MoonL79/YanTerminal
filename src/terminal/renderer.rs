@@ -111,6 +111,10 @@ struct RunKey {
     fg: Color,
     bg: Color,
     underline: bool,
+    /// SGR 2 (dim/faint): draw the run's ink at half intensity toward black.
+    /// elvish emits this for its ghost text; without the flag the renderer
+    /// dropped it and drew the hint at full brightness.
+    dim: bool,
 }
 
 /// A live selection's highlight, applied to every cell it covers.
@@ -719,6 +723,7 @@ fn collect_all_runs(
             fg: cell.fg,
             bg: cell.bg,
             underline: cell.flags.contains(Flags::UNDERLINE),
+            dim: cell.flags.contains(Flags::DIM),
         };
         // Selected cells draw in the selection palette. Overriding the key here
         // splits the run at selection boundaries (adjacent cells with different
@@ -754,6 +759,16 @@ fn collect_all_runs(
     lines
 }
 
+/// Halve each channel toward black, matching the SGR 2 (dim/faint) attribute.
+///
+/// This is how elvish's ghost text (and dim text in WT/tabby) reads: the
+/// foreground is rendered at ~50% intensity as a dark gray instead of the
+/// full-brightness ink.
+#[inline]
+fn dim_rgb(rgb: Rgb) -> Rgb {
+    Rgb::new(rgb.r / 2, rgb.g / 2, rgb.b / 2)
+}
+
 /// Draw one run: an optional background fill, the glyphs, and an underline.
 fn draw_run(
     rt: &ID2D1RenderTarget,
@@ -776,6 +791,11 @@ fn draw_run(
         return Ok(());
     }
 
+    // Foreground ink: resolved, then halved toward black when the run is dim.
+    // The background is never dimmed — dim affects the ink only.
+    let fg = resolve_color(run.key.fg, palette, theme);
+    let fg = if run.key.dim { dim_rgb(fg) } else { fg };
+
     // Background fill, unless it is the (already cleared) default background.
     if !bg_is_default {
         let bg = resolve_color(run.key.bg, palette, theme);
@@ -794,7 +814,6 @@ fn draw_run(
         let layout: IDWriteTextLayout =
             unsafe { font.factory.CreateTextLayout(&text, &font.text_format, w, h) }
                 .map_err(to_io)?;
-        let fg = resolve_color(run.key.fg, palette, theme);
         let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) }
             .map_err(to_io)?;
         unsafe {
@@ -807,9 +826,8 @@ fn draw_run(
         }
     }
 
-    // Underline: a 1px bar along the bottom of the run, in the foreground color.
+    // Underline: a 1px bar along the bottom of the run, in the (dimmed) ink color.
     if run.key.underline {
-        let fg = resolve_color(run.key.fg, palette, theme);
         let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) }
             .map_err(to_io)?;
         let rect = D2D_RECT_F { left: x, top: y + h - 1.0, right: x + w, bottom: y + h };
@@ -1103,6 +1121,36 @@ mod tests {
         assert_eq!(row_text(1).trim_end(), "row01");
         assert_eq!(row_text(2).trim_end(), "row02");
         assert_eq!(row_text(3).trim_end(), "row03");
+    }
+
+    #[test]
+    fn dim_rgb_halves_channels_toward_black() {
+        assert_eq!(dim_rgb(Rgb::new(255, 255, 255)), Rgb::new(127, 127, 127));
+        assert_eq!(dim_rgb(Rgb::new(200, 100, 50)), Rgb::new(100, 50, 25));
+        assert_eq!(dim_rgb(Rgb::new(0, 0, 0)), Rgb::new(0, 0, 0));
+    }
+
+    #[test]
+    fn dim_attribute_flows_into_run_key() {
+        // SGR 2 (dim) applied to "dim" then reset; the run carrying the dimmed
+        // text must be flagged so `draw_run` halves its ink toward black.
+        let mut pane = TerminalPane::new(20, 1, 100);
+        pane.feed("\x1b[2mdim\x1b[0m".as_bytes());
+        let RenderableContent { display_iter, .. } = pane.content();
+        let lines = collect_all_runs(display_iter, 1, 0, None);
+        let dimmed: Vec<&Run> = lines[0].iter().filter(|r| r.key.dim).collect();
+        assert_eq!(
+            dimmed.len(),
+            1,
+            "expected exactly one dim run, got {}",
+            lines[0].iter().filter(|r| r.key.dim).count()
+        );
+        assert!(dimmed[0].text.starts_with("dim"), "text was {:?}", dimmed[0].text);
+        // The reset clears dim: the trailing empty cells must NOT be dim.
+        assert!(
+            lines[0].iter().filter(|r| !r.key.dim).all(|r| r.text.chars().all(|c| c == ' ')),
+            "non-dim runs should be the empty trailing cells"
+        );
     }
 
     #[test]

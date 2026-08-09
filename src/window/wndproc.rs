@@ -13,18 +13,21 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, ScreenToClient, PAINTSTRUCT,
 };
+use windows::Win32::UI::Input::Ime::GCS_RESULTSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PROCESSKEY, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, PostMessageW,
     SetForegroundWindow, SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_CHAR,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
+    WM_TIMER,
 };
 
 use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
+use super::ime;
 use super::App;
 use crate::input::{map_key_with, AppAction, KeyAction, MoveDir};
 use crate::tabs::bar::{close_button_at, tab_cells, tab_index_at};
@@ -203,6 +206,14 @@ pub unsafe extern "system" fn wndproc(
                         return LRESULT(0);
                     }
                     let vk = wparam.0 as u16;
+                    // VK_PROCESSKEY (and every key while an IME composition is
+                    // active) belongs to the IME, not the terminal: hand it to
+                    // the default proc so TranslateMessage's IME routing drives
+                    // the composition. (The settings panel above owns all keys,
+                    // so this never runs while it is open.)
+                    if vk == VK_PROCESSKEY.0 || app.ime.composing {
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
+                    }
                     // GetKeyState returns i16; the high bit (pressed) is set iff
                     // the value is negative.
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
@@ -234,6 +245,71 @@ pub unsafe extern "system" fn wndproc(
                 // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
                 // already handled; swallow it so characters are not doubled.
                 WM_CHAR => return LRESULT(0),
+                // IME composition (the class is CS_IME). The system-owned
+                // composition window displays the preedit; this proc keeps it
+                // positioned at the terminal cursor and writes the committed
+                // string into the active tab's PTY. The settings panel has no
+                // IME input, so during it these messages are ignored.
+                WM_IME_STARTCOMPOSITION => {
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
+                    app.ime.composing = true;
+                    app.ime.pending_ime_char = false;
+                    app.ime.surrogate_high = None;
+                    if let Some(r) = app.ime_cursor_rect() {
+                        ime::position_at(hwnd, r);
+                    }
+                    return LRESULT(0);
+                }
+                // The composition changed. A committed string (GCS_RESULTSTR)
+                // goes to the PTY; an in-progress preedit only re-positions the
+                // window as the cursor moves.
+                WM_IME_COMPOSITION => {
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
+                    if lparam.0 as u32 & GCS_RESULTSTR.0 != 0 {
+                        ime::commit_result(hwnd, app);
+                        app.ime.composing = false;
+                        app.ime.pending_ime_char = true;
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                        // Nonzero = processed, so the system will not post
+                        // WM_IME_CHAR for this same text (TSF IMEs). Legacy
+                        // IMEs that post WM_IME_CHAR anyway are deduped via
+                        // `pending_ime_char`.
+                        return LRESULT(1);
+                    }
+                    // Preedit still building: keep the composition window at
+                    // the cursor.
+                    if let Some(r) = app.ime_cursor_rect() {
+                        ime::position_at(hwnd, r);
+                    }
+                    return LRESULT(0);
+                }
+                WM_IME_ENDCOMPOSITION => {
+                    app.ime.composing = false;
+                    app.ime.pending_ime_char = false;
+                    app.ime.surrogate_high = None;
+                    return LRESULT(0);
+                }
+                // Legacy-GDI IMEs deliver committed text one UTF-16 code unit
+                // per WM_IME_CHAR; this is the fallback path when the commit
+                // did not arrive as GCS_RESULTSTR.
+                WM_IME_CHAR => {
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
+                    if app.ime.pending_ime_char {
+                        // The same commit already reached the PTY via
+                        // GCS_RESULTSTR.
+                        app.ime.pending_ime_char = false;
+                        return LRESULT(0);
+                    }
+                    ime::write_ime_char(app, wparam.0 as u16);
+                    let _ = InvalidateRect(Some(hwnd), None, true);
+                    return LRESULT(0);
+                }
                 // Left-button press: a press inside the tab bar focuses (or, on
                 // the close box, closes) the tab and starts a drag; a press in
                 // the terminal anchors the selection drag.

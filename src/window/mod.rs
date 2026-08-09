@@ -9,6 +9,7 @@ pub mod clipboard;
 pub mod drop_down;
 pub mod focus;
 pub mod hotkey;
+pub mod ime;
 pub mod wndproc;
 
 use std::io;
@@ -24,7 +25,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+    SetWindowLongPtrW, TranslateMessage, CS_IME, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
     GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_VISIBLE,
 };
@@ -84,6 +85,9 @@ pub struct App {
     tab_drag: Option<TabId>,
     /// Mouse drag state for text selection (Task 14).
     mouse: MouseState,
+    /// Win32 IME composition state (see [`ime`]). `None` before the first
+    /// composition; the wndproc tracks it across WM_IME_* messages.
+    ime: ime::Ime,
 }
 
 impl App {
@@ -102,10 +106,12 @@ impl App {
         let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.map_err(to_io)?.0);
 
         // Register the window class. hbrBackground stays null: the client area
-        // is drawn by the DirectComposition swap chain, never by GDI.
+        // is drawn by the DirectComposition swap chain, never by GDI. CS_IME
+        // marks the class as IME-capable so WM_IME_* messages reach the wndproc
+        // and TranslateMessage routes IME keystrokes into composition.
         let class_name = to_wide(CLASS_NAME);
         let wndclass = WNDCLASSW {
-            style: WNDCLASS_STYLES(0),
+            style: WNDCLASS_STYLES(0) | CS_IME,
             lpfnWndProc: Some(wndproc::wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,
@@ -189,6 +195,7 @@ impl App {
             mouse: MouseState::default(),
             hotkey_combo: hotkey_combo_from(config),
             settings: SettingsPanel::new(),
+            ime: ime::Ime::new(),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -381,6 +388,37 @@ impl App {
             Some(m) => grid_cells(terminal_rect.2 as i32, terminal_rect.3 as i32, &m),
             None => (80, 24),
         }
+    }
+
+    /// The active terminal cursor's cell rectangle in client DIPs (== physical
+    /// pixels under per-monitor-V2 DPI awareness), for positioning the IME's
+    /// composition and candidate windows. `None` when the renderer, an active
+    /// pane, or the cursor's screen row are unavailable.
+    ///
+    /// The row uses the same `line + display_offset` mapping the renderer's
+    /// `visible_row` applies, so the IME windows track the drawn cursor (and
+    /// are clipped like it when scrollback pushes it off the viewport).
+    fn ime_cursor_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let metrics = self.renderer.as_ref()?.metrics();
+        let (_, terminal_rect) = self.terminal_layout();
+        let (rx, ry, _, _) = terminal_rect;
+        let content = self.manager.active_pane()?.content();
+        let row = content.cursor.point.line.0 as i32 + content.display_offset as i32;
+        if row < 0 {
+            return None;
+        }
+        let row = row as usize;
+        let (_, rows) = self.terminal_cells();
+        if row >= rows {
+            return None;
+        }
+        let col = content.cursor.point.column.0;
+        Some((
+            rx + col as f32 * metrics.cell_width,
+            ry + row as f32 * metrics.cell_height,
+            metrics.cell_width,
+            metrics.cell_height,
+        ))
     }
 
     /// Persist the settings panel's working config to `config.toml` and apply

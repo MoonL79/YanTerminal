@@ -91,16 +91,20 @@ impl DropDown {
         let progress = if self.visible { ease } else { 1.0 - ease };
         match self.dock {
             Dock::Top => {
+                // Top edge anchored at the work-area top; the bottom edge
+                // descends as the window slides in from the top.
                 let h = (th as f64 * progress) as i32;
-                (tx, ty + th - h, tw, h)
+                (tx, ty, tw, h)
             }
             Dock::Bottom => {
                 let h = (th as f64 * progress) as i32;
                 (tx, wa_y + wa_h - h, tw, h)
             }
             Dock::Left => {
+                // Left edge anchored at the work-area left; the right edge
+                // slides out across the docked width.
                 let w = (tw as f64 * progress) as i32;
-                (tx + tw - w, ty, w, th)
+                (tx, ty, w, th)
             }
             Dock::Right => {
                 let w = (tw as f64 * progress) as i32;
@@ -140,10 +144,11 @@ mod tests {
     fn animation_interpolates_from_hidden() {
         let mut d = DropDown::new(Dock::Top);
         d.anim_start = Instant::now();
-        // t≈0, top dock: ease≈0 → the window is still tucked above the work
-        // area (y ≈ 90 = wa.y + target height), with near-zero height.
+        // t≈0, top dock: ease≈0 → the window is still tucked flush to the top
+        // edge (y = wa.y, anchored there) with near-zero height; the bottom
+        // edge descends toward the target height as the slide progresses.
         let (_, y0, _, h0) = d.current_rect((0, 0, 100, 200), Instant::now());
-        assert!((y0 as f64) >= 90.0 - 1.0 && (y0 as f64) <= 100.0 + 1.0, "y0={y0}");
+        assert_eq!(y0, 0, "y0={y0}");
         assert!((h0 as f64) < 45.0, "h0={h0}");
     }
 
@@ -154,15 +159,16 @@ mod tests {
         let start = Instant::now();
         d.anim_start = start;
 
-        // t≈0: collapse just started → still fully shown (y = wa.y, h = target).
+        // t≈0: collapse just started → still fully shown (y = wa.y = 0, h = target).
         let (_, y0, _, h0) = d.current_rect((0, 0, 100, 200), start);
         assert_eq!(y0, 0, "y0={y0}");
         assert_eq!(h0, 90, "h0={h0}");
 
-        // t ≥ anim_ms: collapse finished → fully hidden (y = wa.y + h, h = 0).
+        // t ≥ anim_ms: collapse finished → fully hidden, top edge still anchored
+        // at wa.y with zero height.
         let end = start + Duration::from_millis(d.anim_ms);
         let (_, y1, _, h1) = d.current_rect((0, 0, 100, 200), end);
-        assert_eq!(y1, 90, "y1={y1}");
+        assert_eq!(y1, 0, "y1={y1}");
         assert_eq!(h1, 0, "h1={h1}");
     }
 
@@ -175,6 +181,25 @@ mod tests {
         assert_eq!(DropDown::new(Dock::Bottom).target_rect(wa), (0, 1080 - dh, 1920, dh));
         assert_eq!(DropDown::new(Dock::Left).target_rect(wa), (0, 0, dw, 1080));
         assert_eq!(DropDown::new(Dock::Right).target_rect(wa), (1920 - dw, 0, dw, 1080));
+    }
+
+    #[test]
+    fn left_dock_slides_out_from_the_left_edge() {
+        let mut d = DropDown::new(Dock::Left);
+        d.anim_start = Instant::now();
+        // t≈0: left dock → x anchored at wa.x = 0, near-zero width; the right
+        // edge advances toward the target width.
+        let (x0, _, w0, _) = d.current_rect((0, 0, 100, 200), Instant::now());
+        assert_eq!(x0, 0, "x0={x0}");
+        assert!((w0 as f64) < 45.0, "w0={w0}");
+
+        let start = Instant::now();
+        d.toggle(); // collapse
+        d.anim_start = start;
+        let end = start + Duration::from_millis(d.anim_ms);
+        let (x1, _, w1, _) = d.current_rect((0, 0, 100, 200), end);
+        assert_eq!(x1, 0, "x1={x1}");
+        assert_eq!(w1, 0, "w1={w1}");
     }
 
     #[test]
