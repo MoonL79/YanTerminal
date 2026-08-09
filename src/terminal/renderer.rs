@@ -1,0 +1,602 @@
+//! Direct3D 11 / DirectComposition / Direct2D renderer core.
+//!
+//! Owns the full presentation pipeline that draws the terminal grid and
+//! cursor:
+//!
+//! * a D3D11 hardware device with BGRA support,
+//! * a DXGI composition swap chain (`FLIP_SEQUENTIAL`, premultiplied alpha),
+//! * a DirectComposition device/target/visual wired to the window,
+//! * a Direct2D device context that renders text runs and the cursor.
+//!
+//! The pipeline is built in [`Renderer::new`] (Step 1 of the task), the grid is
+//! drawn in [`Renderer::render`] (Step 2), and the window drives both from
+//! `WM_PAINT` / `WM_SIZE` (Step 3). All coordinates are DIPs at the D2D
+//! device-context DPI (96 by default), which keeps the layout arithmetic equal
+//! to physical pixels for the 1:1 composition swap chain.
+
+use std::io;
+
+use alacritty_terminal::grid::GridIterator;
+use alacritty_terminal::term::cell::{Cell, Flags};
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::term::{RenderableContent, RenderableCursor};
+use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor};
+
+use windows::core::Interface;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1CreateDevice, D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Bitmap1,
+    ID2D1Device, ID2D1DeviceContext, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush,
+};
+use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, ID3D11Device,
+};
+use windows::Win32::Graphics::DirectComposition::{
+    DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
+};
+use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+    DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGISurface, IDXGISwapChain,
+    IDXGISwapChain1,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::config::model::{Rgb, Theme};
+use crate::terminal::font::FontEngine;
+
+/// Number of buffers in the flip-model composition swap chain.
+const BUFFER_COUNT: u32 = 2;
+
+/// The Direct2D/DirectComposition renderer.
+pub struct Renderer {
+    /// Direct2D device context: creates the swap-chain bitmaps and the target.
+    d2d_ctx: ID2D1DeviceContext,
+    /// `ID2D1RenderTarget` view of `d2d_ctx` (same COM object) — exposes the
+    /// drawing calls (`BeginDraw`, `Clear`, `FillRectangle`, `DrawTextLayout`).
+    render_target: ID2D1RenderTarget,
+    /// Composition swap chain that owns the presentable buffers.
+    swap_chain: IDXGISwapChain1,
+    /// DirectComposition device; must stay alive for the visual to composite.
+    dcomp_device: IDCompositionDevice,
+    /// Window target the visual is rooted into.
+    dcomp_target: IDCompositionTarget,
+    /// Root visual whose content is the swap chain.
+    dcomp_visual: IDCompositionVisual,
+    /// Font engine (factories + text format + cell metrics).
+    font: FontEngine,
+    /// Current theme; the fallback for any color the live palette does not carry.
+    theme: Theme,
+    /// Swap-chain buffer size in pixels.
+    size: (f32, f32),
+}
+
+/// A horizontal span of cells sharing one foreground, background and underline
+/// state — the smallest unit the renderer draws.
+struct Run {
+    /// Grid row (0 = top visible line).
+    line: usize,
+    /// First grid column of the run.
+    start_col: usize,
+    /// Number of grid columns the run spans.
+    cols: usize,
+    /// Concatenated glyphs (one per spanned cell, minus wide-char spacers).
+    text: String,
+    /// The color / underline key the run was aggregated under.
+    key: RunKey,
+}
+
+/// Equality key used to aggregate adjacent cells into a [`Run`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunKey {
+    fg: Color,
+    bg: Color,
+    underline: bool,
+}
+
+impl Renderer {
+    /// Build the entire Direct3D 11 + DXGI + DirectComposition + Direct2D
+    /// pipeline for `hwnd`, sized to the window's current client area.
+    pub fn new(hwnd: HWND, font: &FontEngine, theme: &Theme) -> io::Result<Renderer> {
+        // (px_w, px_h): physical client size the swap chain is created at.
+        let (px_w, px_h) = client_size(hwnd)?;
+
+        // 1. D3D11 device with BGRA support (required by Direct2D).
+        let mut device: Option<ID3D11Device> = None;
+        let mut feature_level = D3D_FEATURE_LEVEL(0);
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                Default::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                Some(&mut feature_level),
+                None,
+            )
+            .map_err(to_io)?;
+        }
+        let device = device.ok_or_else(|| io::Error::other("D3D11CreateDevice returned no device"))?;
+        log::debug!("renderer: D3D11 device at feature level {}", feature_level.0);
+        let dxgi_device: IDXGIDevice = device.cast().map_err(to_io)?;
+
+        // 2. DXGI factory + composition swap chain.
+        let factory: IDXGIFactory2 =
+            unsafe { CreateDXGIFactory2::<IDXGIFactory2>(DXGI_CREATE_FACTORY_FLAGS(0)) }
+                .map_err(to_io)?;
+        let swap_chain_desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: px_w,
+            Height: px_h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: false.into(),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: BUFFER_COUNT,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            Flags: 0,
+        };
+        let swap_chain: IDXGISwapChain1 = unsafe {
+            factory.CreateSwapChainForComposition(&dxgi_device, &swap_chain_desc, None)
+        }
+        .map_err(to_io)?;
+
+        // 3. DirectComposition: device -> target -> visual -> swap chain.
+        let dcomp_device: IDCompositionDevice =
+            unsafe { DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi_device) }
+                .map_err(to_io)?;
+        let dcomp_target: IDCompositionTarget =
+            unsafe { dcomp_device.CreateTargetForHwnd(hwnd, true) }.map_err(to_io)?;
+        let dcomp_visual: IDCompositionVisual =
+            unsafe { dcomp_device.CreateVisual() }.map_err(to_io)?;
+        unsafe { dcomp_visual.SetContent(&swap_chain) }.map_err(to_io)?;
+        unsafe { dcomp_target.SetRoot(&dcomp_visual) }.map_err(to_io)?;
+        unsafe { dcomp_device.Commit() }.map_err(to_io)?;
+
+        // 4. Direct2D device + device context.
+        let d2d_device: ID2D1Device =
+            unsafe { D2D1CreateDevice(&dxgi_device, None) }.map_err(to_io)?;
+        let d2d_ctx: ID2D1DeviceContext = unsafe {
+            d2d_device.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+        }
+        .map_err(to_io)?;
+        let render_target: ID2D1RenderTarget = d2d_ctx.cast().map_err(to_io)?;
+
+        Ok(Renderer {
+            d2d_ctx,
+            render_target,
+            swap_chain,
+            dcomp_device,
+            dcomp_target,
+            dcomp_visual,
+            font: FontEngine {
+                factory: font.factory.clone(),
+                d2d_factory: font.d2d_factory.clone(),
+                text_format: font.text_format.clone(),
+                metrics: font.metrics,
+            },
+            theme: theme.clone(),
+            size: (px_w as f32, px_h as f32),
+        })
+    }
+
+    /// Render one frame of `content` into the swap chain.
+    ///
+    /// `cells` is the grid size `(columns, screen_lines)`; it bounds how many
+    /// rows are drawn (rows past the pane's own screen lines simply have no
+    /// runs, leaving the cleared background).
+    ///
+    /// The content is taken **by value**: `RenderableContent::display_iter` is a
+    /// `GridIterator` that is neither `Clone` nor `Copy`, so it can only be
+    /// consumed by moving it out of the struct. This is a necessary deviation
+    /// from the brief's `&RenderableContent` sketch — the field is destructured
+    /// up front and only the iterator is consumed; `colors`/`cursor` are read
+    /// afterward.
+    pub fn render(
+        &mut self,
+        content: RenderableContent<'_>,
+        cells: (usize, usize),
+    ) -> io::Result<()> {
+        let (_, rows) = cells;
+
+        // Swap-chain back buffer -> D2D bitmap target.
+        let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
+        let surface: IDXGISurface =
+            unsafe { swap_chain.GetBuffer::<IDXGISurface>(0) }.map_err(to_io)?;
+        let bitmap: ID2D1Bitmap1 =
+            unsafe { self.d2d_ctx.CreateBitmapFromDxgiSurface(&surface, None) }.map_err(to_io)?;
+        unsafe { self.d2d_ctx.SetTarget(&bitmap) };
+
+        // Draw the frame.
+        let bg = color_f(self.theme.background, 1.0);
+        unsafe { self.render_target.BeginDraw() };
+        unsafe { self.render_target.Clear(Some(&bg)) };
+
+        // Split the content: the grid iterator is consumed by run collection,
+        // while colors and cursor are read after it.
+        let RenderableContent { display_iter, cursor, colors, .. } = content;
+
+        let lines = collect_all_runs(display_iter, rows);
+        for line in &lines {
+            for run in line {
+                draw_run(&self.render_target, &self.font, &self.theme, colors, run)?;
+            }
+        }
+        draw_cursor(&self.render_target, &cursor, &self.font.metrics, &self.theme)?;
+
+        let _ = unsafe { self.render_target.EndDraw(None, None) };
+        // Release the D2D reference to the swap-chain buffer before it flips.
+        unsafe { self.d2d_ctx.SetTarget(None::<&ID2D1Image>) };
+        let _ = unsafe { swap_chain.Present(1, DXGI_PRESENT(0)) };
+
+        Ok(())
+    }
+
+    /// Resize the swap-chain buffers to the given pixel size.
+    ///
+    /// `px_w` / `px_h` are the client size in pixels; `cells` is accepted for
+    /// API compatibility with the interface contract (the caller recomputes the
+    /// grid on the next render anyway).
+    pub fn resize(&mut self, px_w: f32, px_h: f32, _cells: (usize, usize)) -> io::Result<()> {
+        let (w, h) = (px_w.max(1.0) as u32, px_h.max(1.0) as u32);
+        let swap_chain: &IDXGISwapChain = (&self.swap_chain).into();
+        unsafe {
+            swap_chain
+                .ResizeBuffers(
+                    BUFFER_COUNT,
+                    w,
+                    h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_SWAP_CHAIN_FLAG(0),
+                )
+                .map_err(to_io)?;
+        }
+        self.size = (w as f32, h as f32);
+        log::debug!("renderer: resized swap chain to {w}x{h}");
+        Ok(())
+    }
+
+    /// Replace the theme used for fallback color resolution.
+    pub fn update_theme(&mut self, theme: &Theme) {
+        self.theme = theme.clone();
+    }
+
+    /// The cell geometry the grid is laid out with.
+    ///
+    /// The App uses this to compute `cells` from the client size.
+    pub fn metrics(&self) -> crate::terminal::font::TextMetrics {
+        self.font.metrics
+    }
+}
+
+/// Current client size of `hwnd` in pixels.
+fn client_size(hwnd: HWND) -> io::Result<(u32, u32)> {
+    let mut rect = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rect).map_err(to_io)? };
+    Ok(((rect.right - rect.left).max(1) as u32, (rect.bottom - rect.top).max(1) as u32))
+}
+
+/// Aggregate every line's cells into runs, one bucket per visible row.
+///
+/// `iter` is the pane's display iterator; it is consumed once here (the caller
+/// cannot re-iterate per line), so runs are bucketed per line in a single pass.
+fn collect_all_runs(iter: GridIterator<'_, Cell>, rows: usize) -> Vec<Vec<Run>> {
+    let mut lines: Vec<Vec<Run>> = (0..rows).map(|_| Vec::new()).collect();
+    let mut current: Option<Run> = None;
+
+    for idx in iter {
+        let line = idx.point.line.0;
+        if line < 0 || line as usize >= rows {
+            continue;
+        }
+        let line = line as usize;
+        let col = idx.point.column.0;
+        let cell = &idx.cell;
+        // Wide-char spacers follow their wide glyph and carry no ink.
+        if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+            continue;
+        }
+        let key = RunKey {
+            fg: cell.fg,
+            bg: cell.bg,
+            underline: cell.flags.contains(Flags::UNDERLINE),
+        };
+
+        if let Some(run) = current.as_mut() {
+            if run.line == line && run.key == key && run.start_col + run.cols == col {
+                run.text.push(cell.c);
+                run.cols += 1;
+                continue;
+            }
+            let finished = current.take().unwrap();
+            lines[finished.line].push(finished);
+        }
+        current = Some(Run {
+            line,
+            start_col: col,
+            cols: 1,
+            text: String::from(cell.c),
+            key,
+        });
+    }
+    if let Some(run) = current.take() {
+        lines[run.line].push(run);
+    }
+    lines
+}
+
+/// Draw one run: an optional background fill, the glyphs, and an underline.
+fn draw_run(
+    rt: &ID2D1RenderTarget,
+    font: &FontEngine,
+    theme: &Theme,
+    palette: &Colors,
+    run: &Run,
+) -> io::Result<()> {
+    let x = run.start_col as f32 * font.metrics.cell_width;
+    let y = run.line as f32 * font.metrics.cell_height;
+    let w = run.cols as f32 * font.metrics.cell_width;
+    let h = font.metrics.cell_height;
+
+    // Skip truly empty runs (only spaces on the default background) — there is
+    // no ink and no fill to emit, so drawing them wastes a brush + layout.
+    let bg_is_default = run.key.bg == Color::Named(NamedColor::Background)
+        && palette[NamedColor::Background].is_none();
+    let only_spaces = run.text.chars().all(|c| c == ' ');
+    if only_spaces && bg_is_default && !run.key.underline {
+        return Ok(());
+    }
+
+    // Background fill, unless it is the (already cleared) default background.
+    if !bg_is_default {
+        let bg = resolve_color(run.key.bg, palette, theme);
+        let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(bg, 1.0), None) }
+            .map_err(to_io)?;
+        let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        unsafe { rt.FillRectangle(&rect, &brush) };
+    }
+
+    // Glyphs. The layout is sized to the run's cell span; with a monospace
+    // face the text never wraps. The layout is drawn at the cell origin, and
+    // because the text format uses the same font size the metrics were measured
+    // with, the layout's baseline lands exactly on `metrics.baseline`.
+    if !run.text.is_empty() {
+        let text: Vec<u16> = run.text.encode_utf16().collect();
+        let layout: IDWriteTextLayout =
+            unsafe { font.factory.CreateTextLayout(&text, &font.text_format, w, h) }
+                .map_err(to_io)?;
+        let fg = resolve_color(run.key.fg, palette, theme);
+        let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) }
+            .map_err(to_io)?;
+        unsafe {
+            rt.DrawTextLayout(
+                windows_numerics::Vector2 { X: x, Y: y },
+                &layout,
+                &brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+            );
+        }
+    }
+
+    // Underline: a 1px bar along the bottom of the run, in the foreground color.
+    if run.key.underline {
+        let fg = resolve_color(run.key.fg, palette, theme);
+        let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) }
+            .map_err(to_io)?;
+        let rect = D2D_RECT_F { left: x, top: y + h - 1.0, right: x + w, bottom: y + h };
+        unsafe { rt.FillRectangle(&rect, &brush) };
+    }
+    Ok(())
+}
+
+/// Draw the terminal cursor at its grid point.
+fn draw_cursor(
+    rt: &ID2D1RenderTarget,
+    cursor: &RenderableCursor,
+    metrics: &crate::terminal::font::TextMetrics,
+    theme: &Theme,
+) -> io::Result<()> {
+    if cursor.shape == CursorShape::Hidden {
+        return Ok(());
+    }
+    let line = cursor.point.line.0;
+    if line < 0 {
+        return Ok(());
+    }
+    let line = line as usize;
+    let col = cursor.point.column.0;
+    let x = col as f32 * metrics.cell_width;
+    let y = line as f32 * metrics.cell_height;
+    let w = metrics.cell_width;
+    let h = metrics.cell_height;
+
+    let brush: ID2D1SolidColorBrush =
+        unsafe { rt.CreateSolidColorBrush(&color_f(theme.cursor, 1.0), None) }.map_err(to_io)?;
+
+    match cursor.shape {
+        // Solid block: the whole cell.
+        CursorShape::Block => {
+            let rect = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+            unsafe { rt.FillRectangle(&rect, &brush) };
+        }
+        // I-beam caret: a thin vertical bar on the left edge.
+        CursorShape::Beam => {
+            let rect = D2D_RECT_F { left: x, top: y, right: x + 2.0, bottom: y + h };
+            unsafe { rt.FillRectangle(&rect, &brush) };
+        }
+        // Underline caret: a bar along the bottom edge.
+        CursorShape::Underline => {
+            let rect = D2D_RECT_F { left: x, top: y + h - 2.0, right: x + w, bottom: y + h };
+            unsafe { rt.FillRectangle(&rect, &brush) };
+        }
+        // Hollow block (e.g. when the window is unfocused): a 1px outline.
+        CursorShape::HollowBlock => {
+            let top = D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + 1.0 };
+            let bottom = D2D_RECT_F { left: x, top: y + h - 1.0, right: x + w, bottom: y + h };
+            let left = D2D_RECT_F { left: x, top: y, right: x + 1.0, bottom: y + h };
+            let right = D2D_RECT_F { left: x + w - 1.0, top: y, right: x + w, bottom: y + h };
+            unsafe {
+                rt.FillRectangle(&top, &brush);
+                rt.FillRectangle(&bottom, &brush);
+                rt.FillRectangle(&left, &brush);
+                rt.FillRectangle(&right, &brush);
+            }
+        }
+        CursorShape::Hidden => return Ok(()),
+    }
+    Ok(())
+}
+
+/// Resolve a cell color against the live palette, falling back to the theme.
+///
+/// Priority, matching the task contract: an explicit `Spec(Rgb)` wins; an
+/// `Indexed(i)` below 16 reads the palette's ANSI slot (theme fallback); an
+/// `Indexed(i)` at/above 16 uses the fixed xterm 256-color table; a `Named`
+/// color reads the palette's named slot (theme fallback).
+fn resolve_color(color: Color, palette: &Colors, theme: &Theme) -> Rgb {
+    match color {
+        Color::Spec(rgb) => Rgb::new(rgb.r, rgb.g, rgb.b),
+        Color::Indexed(i) if i < 16 => {
+            let slot = palette[i as usize];
+            slot.map(|c| Rgb::new(c.r, c.g, c.b)).unwrap_or_else(|| {
+                if i < 8 {
+                    theme.normal[i as usize]
+                } else {
+                    theme.bright[i as usize - 8]
+                }
+            })
+        }
+        Color::Indexed(i) => xterm_256(i),
+        Color::Named(name) => palette[name]
+            .map(|c| Rgb::new(c.r, c.g, c.b))
+            .unwrap_or_else(|| named_fallback(name, theme)),
+    }
+}
+
+/// Theme fallback for a named color not overridden by the live palette.
+fn named_fallback(name: NamedColor, theme: &Theme) -> Rgb {
+    match name {
+        NamedColor::Foreground => theme.foreground,
+        NamedColor::Background => theme.background,
+        NamedColor::Cursor => theme.cursor,
+        NamedColor::Black => theme.normal[0],
+        NamedColor::Red => theme.normal[1],
+        NamedColor::Green => theme.normal[2],
+        NamedColor::Yellow => theme.normal[3],
+        NamedColor::Blue => theme.normal[4],
+        NamedColor::Magenta => theme.normal[5],
+        NamedColor::Cyan => theme.normal[6],
+        NamedColor::White => theme.normal[7],
+        NamedColor::BrightBlack => theme.bright[0],
+        NamedColor::BrightRed => theme.bright[1],
+        NamedColor::BrightGreen => theme.bright[2],
+        NamedColor::BrightYellow => theme.bright[3],
+        NamedColor::BrightBlue => theme.bright[4],
+        NamedColor::BrightMagenta => theme.bright[5],
+        NamedColor::BrightCyan => theme.bright[6],
+        NamedColor::BrightWhite => theme.bright[7],
+        // Dim colors / dim foreground are not part of the 16-color theme;
+        // approximate with their non-dim counterpart.
+        NamedColor::DimBlack => theme.normal[0],
+        NamedColor::DimRed => theme.normal[1],
+        NamedColor::DimGreen => theme.normal[2],
+        NamedColor::DimYellow => theme.normal[3],
+        NamedColor::DimBlue => theme.normal[4],
+        NamedColor::DimMagenta => theme.normal[5],
+        NamedColor::DimCyan => theme.normal[6],
+        NamedColor::DimWhite => theme.normal[7],
+        NamedColor::DimForeground => theme.foreground,
+        NamedColor::BrightForeground => theme.foreground,
+    }
+}
+
+/// The fixed xterm 256-color table for indices 16..=255.
+///
+/// 16..232 is a 6x6x6 color cube; 232..256 is a 24-step grayscale ramp.
+fn xterm_256(i: u8) -> Rgb {
+    let i = i as u16;
+    if i < 232 {
+        let idx = i - 16;
+        let r = idx / 36;
+        let g = (idx / 6) % 6;
+        let b = idx % 6;
+        let channel = |c: u16| if c == 0 { 0 } else { 55 + c as u8 * 40 };
+        Rgb::new(channel(r), channel(g), channel(b))
+    } else {
+        let v = 8 + (i - 232) as u8 * 10;
+        Rgb::new(v, v, v)
+    }
+}
+
+/// Convert a theme color to a Direct2D color with the given alpha.
+fn color_f(c: Rgb, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
+        a,
+    }
+}
+
+/// Map a windows-rs error to `io::Error`, keeping the full HRESULT as the
+/// error's inner value.
+fn to_io(e: windows::core::Error) -> io::Error {
+    io::Error::other(e)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::vte::ansi::Rgb as AnsiRgb;
+
+    #[test]
+    fn xterm_256_cube_corners() {
+        // Cube start (16): black.
+        assert_eq!(xterm_256(16), Rgb::new(0, 0, 0));
+        // First cube step: 0x00 -> 0x5f (95).
+        assert_eq!(xterm_256(17), Rgb::new(0, 0, 95));
+        // Cube end (231): 255,255,255.
+        assert_eq!(xterm_256(231), Rgb::new(255, 255, 255));
+        // Grayscale ramp start (232) / end (255).
+        assert_eq!(xterm_256(232), Rgb::new(8, 8, 8));
+        assert_eq!(xterm_256(255), Rgb::new(238, 238, 238));
+    }
+
+    #[test]
+    fn xterm_256_mid_cube_channel() {
+        // Index 16 + 1*36 + 2*6 + 3 => r=95, g=135, b=175.
+        assert_eq!(xterm_256(16 + 36 + 12 + 3), Rgb::new(95, 135, 175));
+    }
+
+    #[test]
+    fn resolve_spec_and_named_fallback() {
+        let theme = Theme::default_dark();
+        let palette = Colors::default();
+        assert_eq!(
+            resolve_color(Color::Spec(AnsiRgb { r: 1, g: 2, b: 3 }), &palette, &theme),
+            Rgb::new(1, 2, 3)
+        );
+        // Named foreground with empty palette falls back to the theme.
+        assert_eq!(
+            resolve_color(Color::Named(NamedColor::Foreground), &palette, &theme),
+            theme.foreground
+        );
+        // Indexed < 16 with empty palette falls back to the theme ANSI slot.
+        assert_eq!(resolve_color(Color::Indexed(1), &palette, &theme), theme.normal[1]);
+        assert_eq!(resolve_color(Color::Indexed(9), &palette, &theme), theme.bright[1]);
+        // Indexed >= 16 uses the fixed xterm table.
+        assert_eq!(
+            resolve_color(Color::Indexed(231), &palette, &theme),
+            Rgb::new(255, 255, 255)
+        );
+    }
+}

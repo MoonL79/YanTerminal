@@ -792,6 +792,7 @@ dependencies = [
  "simplelog",
  "toml",
  "windows",
+ "windows-numerics",
 ]
 
 [[package]]

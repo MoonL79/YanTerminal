@@ -23,6 +23,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 use crate::config::model::Config;
+use crate::terminal::emulation::TerminalPane;
+use crate::terminal::font::{FontEngine, TextMetrics};
+use crate::terminal::renderer::Renderer;
 
 /// Window class name for the application's single top-level window.
 const CLASS_NAME: &str = "YanTerminalWindow";
@@ -40,6 +43,10 @@ pub struct App {
     pub(crate) client_width: i32,
     /// Client-area height in physical pixels, refreshed on `WM_SIZE`.
     pub(crate) client_height: i32,
+    /// Direct2D/DirectComposition renderer (created in [`App::new`]).
+    renderer: Option<Renderer>,
+    /// Terminal emulation pane driving the renderer.
+    pane: Option<TerminalPane>,
 }
 
 impl App {
@@ -58,7 +65,7 @@ impl App {
         let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.map_err(to_io)?.0);
 
         // Register the window class. hbrBackground stays null: the client area
-        // is self-drawn (a black FillRect in WM_PAINT until the renderer lands).
+        // is drawn by the DirectComposition swap chain, never by GDI.
         let class_name = to_wide(CLASS_NAME);
         let wndclass = WNDCLASSW {
             style: WNDCLASS_STYLES(0),
@@ -116,6 +123,8 @@ impl App {
             running: true,
             client_width: 0,
             client_height: 0,
+            renderer: None,
+            pane: None,
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -124,6 +133,21 @@ impl App {
         unsafe { GetClientRect(hwnd, &mut cr).map_err(to_io)? };
         app.client_width = cr.right - cr.left;
         app.client_height = cr.bottom - cr.top;
+
+        // Build the renderer and a smoke pane, and push the first frame.
+        //
+        // DirectComposition does not auto-invalidate, so the explicit render
+        // here is what makes the text visible before any WM_PAINT arrives.
+        let font = FontEngine::new(&config.font)?;
+        let mut renderer = Renderer::new(hwnd, &font, &config.theme)?;
+        let mut pane = TerminalPane::new(80, 24, 1000);
+        pane.feed(b"hello yan\r\n");
+        let cells = grid_cells(app.client_width, app.client_height, &font.metrics);
+        // RenderableContent is consumed by value (its display iterator is not
+        // Clone), so build it fresh from the pane each frame.
+        renderer.render(pane.content(), cells)?;
+        app.renderer = Some(renderer);
+        app.pane = Some(pane);
 
         // WndProc -> App wiring. The pointer registered here stays valid for
         // the synchronous WM_PAINT forced below; `run()` re-registers the live
@@ -171,6 +195,17 @@ impl App {
 /// Encode a Rust string as a null-terminated UTF-16 buffer for Win32 calls.
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Number of grid cells that fit into a client area of `px_w` x `px_h` pixels,
+/// given the font's cell metrics (floored, at least one of each).
+///
+/// Both quantities are in the same 96-DPI unit the renderer draws with, so a
+/// plain division is correct.
+pub(crate) fn grid_cells(px_w: i32, px_h: i32, metrics: &TextMetrics) -> (usize, usize) {
+    let cols = (px_w.max(0) as f32 / metrics.cell_width).floor().max(1.0) as usize;
+    let rows = (px_h.max(0) as f32 / metrics.cell_height).floor().max(1.0) as usize;
+    (cols, rows)
 }
 
 /// Map a windows-rs error to a `std::io::Error`, extracting the Win32 error
