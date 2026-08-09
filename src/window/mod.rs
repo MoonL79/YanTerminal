@@ -32,6 +32,7 @@ use windows::core::PCWSTR;
 
 use self::drop_down::DropDown;
 use crate::config::model::{Behavior, Config, Display, Font, Theme};
+use crate::input::keymap::Combo;
 use crate::input::mouse::MouseState;
 use crate::tabs::bar::{layout_rects, tab_cells};
 use crate::tabs::manager::{TabId, TabManager};
@@ -79,6 +80,9 @@ pub struct App {
     mouse: MouseState,
     /// The resolved theme (tab-bar colors are re-read every paint).
     theme: Theme,
+    /// The configured global hotkey combo (default F12), parsed from
+    /// `config.keybindings["toggle_visible"]`.
+    hotkey_combo: Combo,
 }
 
 impl App {
@@ -184,6 +188,7 @@ impl App {
             tab_drag: None,
             mouse: MouseState::default(),
             theme: config.theme.clone(),
+            hotkey_combo: hotkey_combo_from(config),
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -246,10 +251,11 @@ impl App {
         // Make the main hwnd reachable from the WinEvent hook, which runs on a
         // system thread with no user-data parameter.
         hotkey::set_hook_hwnd(self.hwnd);
-        // Register the global F12 hotkey. Failure (e.g. F12 already owned by
-        // another app) is non-fatal: log and continue, the user can rebind.
-        if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID) {
-            log::error!("failed to register F12 global hotkey: {e}");
+        // Register the global hotkey combo. Failure (e.g. the combo already
+        // owned by another app) is non-fatal: log and continue, the user can
+        // rebind.
+        if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID, &self.hotkey_combo) {
+            log::error!("failed to register global hotkey {}: {e}", self.hotkey_combo.format());
         }
         // Listen for foreground changes so the drop-down auto-retracts when
         // focus moves to another window on the same monitor (or anywhere, for
@@ -399,4 +405,10 @@ pub(crate) fn grid_cells(px_w: i32, px_h: i32, metrics: &TextMetrics) -> (usize,
 /// `HRESULT_FROM_WIN32`-encoded system errors).
 pub(crate) fn to_io(e: windows::core::Error) -> io::Error {
     io::Error::from_raw_os_error(e.code().0 & 0xFFFF)
+}
+
+/// The `toggle_visible` combo from the config's keybindings (default F12).
+fn hotkey_combo_from(config: &Config) -> Combo {
+    Combo::parse(config.keybindings.get("toggle_visible").map(String::as_str).unwrap_or("f12"))
+        .unwrap_or(Combo { vk: 0x7B, ctrl: false, shift: false, alt: false })
 }

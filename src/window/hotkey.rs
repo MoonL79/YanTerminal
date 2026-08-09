@@ -31,13 +31,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_F12,
+    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetWindowRect, PostMessageW, SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER,
 };
 
 use super::to_io;
+use crate::input::keymap::Combo;
 use crate::terminal::pty::WM_APP_FG_CHANGED;
 
 /// Identifier for the F12 global hotkey.
@@ -200,12 +201,13 @@ pub fn set_window_to_monitor(hwnd: HWND, id: u32) {
     };
 }
 
-/// Register F12 as a global hotkey delivered to `hwnd`, which works even when
-/// the window is hidden. On failure (e.g. F12 already owned by another app)
-/// the caller logs and continues — the user can rebind.
-pub fn register_hotkey(hwnd: HWND, id: i32) -> io::Result<()> {
+/// Register `combo` as a global hotkey delivered to `hwnd`, which works even
+/// when the window is hidden. On failure (e.g. the key is already owned by
+/// another app) the caller logs and continues — the user can rebind.
+pub fn register_hotkey(hwnd: HWND, id: i32, combo: &Combo) -> io::Result<()> {
+    let mods = HOT_KEY_MODIFIERS(MOD_NOREPEAT.0 | combo.modifiers());
     unsafe {
-        RegisterHotKey(Some(hwnd), id, MOD_NOREPEAT, VK_F12.0 as u32).map_err(to_io)?;
+        RegisterHotKey(Some(hwnd), id, mods, combo.vk as u32).map_err(to_io)?;
     }
     Ok(())
 }
