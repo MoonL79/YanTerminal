@@ -329,19 +329,29 @@ impl TabManager {
 
     /// Recompute `matrix.fixed` from the client size. Driven by `App::relayout()`
     /// — no longer by the tab count, so tabs never stretch to fill a row.
-    pub fn update_matrix_fixed(&mut self, client_w: f32, client_h: f32) {
-        self.matrix.fixed = fixed_for(self.matrix.dock, client_w, client_h, self.tab_max_width).max(1);
+    /// `tab_line_h` is the tab font's measured line height (the per-column cell
+    /// height for Left/Right docks).
+    pub fn update_matrix_fixed(&mut self, client_w: f32, client_h: f32, tab_line_h: f32) {
+        self.matrix.fixed =
+            fixed_for(self.matrix.dock, client_w, client_h, self.tab_max_width, tab_line_h).max(1);
     }
 }
 
 /// Pure: the `matrix.fixed` count (tabs per row / per column) for a dock +
 /// client size + max tab width. Top/Bottom: per row = `floor(bar width /
 /// tab_max_width)`; Left/Right: per column = `floor(bar height /
-/// TAB_BAR_ROW_H)`. Always at least 1.
-pub fn fixed_for(dock: Dock, client_w: f32, client_h: f32, tab_max_width: f32) -> usize {
+/// tab_line_h)` (each vertical tab is sized to the tab font's line height).
+/// Always at least 1.
+pub fn fixed_for(
+    dock: Dock,
+    client_w: f32,
+    client_h: f32,
+    tab_max_width: f32,
+    tab_line_h: f32,
+) -> usize {
     match dock {
         Dock::Top | Dock::Bottom => (client_w / tab_max_width.max(1.0)).floor().max(1.0) as usize,
-        Dock::Left | Dock::Right => (client_h / crate::tabs::bar::TAB_BAR_ROW_H).floor().max(1.0) as usize,
+        Dock::Left | Dock::Right => (client_h / tab_line_h.max(1.0)).floor().max(1.0) as usize,
     }
 }
 
@@ -597,13 +607,15 @@ mod tests {
     fn fixed_for_adapts_to_client_size() {
         use crate::config::model::Dock;
         // Top/Bottom: per row = floor(bar width / tab_max_width).
-        assert_eq!(fixed_for(Dock::Top, 1920.0, 1080.0, 180.0), 10);
-        assert_eq!(fixed_for(Dock::Bottom, 1920.0, 1080.0, 180.0), 10);
-        assert_eq!(fixed_for(Dock::Top, 1280.0, 720.0, 180.0), 7);
-        assert_eq!(fixed_for(Dock::Top, 400.0, 300.0, 180.0), 2);
-        assert_eq!(fixed_for(Dock::Top, 100.0, 100.0, 180.0), 1);  // minimum 1
-        // Left/Right: per column = floor(bar height / TAB_BAR_ROW_H).
-        assert_eq!(fixed_for(Dock::Left, 1920.0, 1080.0, 180.0), 45);
-        assert_eq!(fixed_for(Dock::Left, 1920.0, 20.0, 180.0), 1); // minimum 1
+        assert_eq!(fixed_for(Dock::Top, 1920.0, 1080.0, 180.0, 24.0), 10);
+        assert_eq!(fixed_for(Dock::Bottom, 1920.0, 1080.0, 180.0, 24.0), 10);
+        assert_eq!(fixed_for(Dock::Top, 1280.0, 720.0, 180.0, 24.0), 7);
+        assert_eq!(fixed_for(Dock::Top, 400.0, 300.0, 180.0, 24.0), 2);
+        assert_eq!(fixed_for(Dock::Top, 100.0, 100.0, 180.0, 24.0), 1);  // minimum 1
+        // Left/Right: per column = floor(bar height / tab font line height).
+        assert_eq!(fixed_for(Dock::Left, 1920.0, 1080.0, 180.0, 24.0), 45);
+        assert_eq!(fixed_for(Dock::Left, 1920.0, 20.0, 180.0, 24.0), 1); // minimum 1
+        // A bigger tab font means taller cells → fewer per column.
+        assert_eq!(fixed_for(Dock::Left, 1920.0, 1080.0, 180.0, 36.0), 30);
     }
 }

@@ -187,7 +187,7 @@ impl App {
         // every tab's reader thread. Everything is created before the `App`
         // struct so construction can fail cleanly with `?`.
         let font = FontEngine::new(&config.font)?;
-        let renderer = Renderer::new(hwnd, &font, &config.theme, &config.background)?;
+        let renderer = Renderer::new(hwnd, &font, &config.tab_font, &config.theme, &config.background)?;
         let (pty_tx, pty_rx) = mpsc::channel();
         let manager = TabManager::new(config, hwnd, pty_tx)?;
 
@@ -374,10 +374,25 @@ impl App {
         self.zoom(-1.0);
     }
 
+    /// The tab bar's measured text line height — the thickness driver for the
+    /// bar (each Top/Bottom row is `tab_line_h` tall; each Left/Right column's
+    /// cell is that tall too). Independent of the terminal font: only the tab
+    /// font (and thus [`crate::terminal::renderer::Renderer::tab_metrics`])
+    /// moves it. Falls back to the reference constant before the renderer
+    /// exists.
+    fn tab_line_height(&self) -> f32 {
+        self.renderer
+            .as_ref()
+            .map(|r| r.tab_metrics().cell_height)
+            .unwrap_or(crate::tabs::bar::REF_TAB_LINE_H)
+    }
+
     /// Recompute the terminal grid size from the current client area, resize
     /// the swap chain / active pane / active PTY to match, and repaint.
     fn relayout(&mut self) {
-        self.manager.update_matrix_fixed(self.client_width as f32, self.client_height as f32);
+        let tab_line_h = self.tab_line_height();
+        self.manager
+            .update_matrix_fixed(self.client_width as f32, self.client_height as f32, tab_line_h);
         let (cols, rows) = self.terminal_cells();
         if let Some(renderer) = self.renderer.as_mut() {
             let _ = renderer.resize(
@@ -407,6 +422,7 @@ impl App {
             self.manager.matrix.dims(),
             self.client_width as f32,
             self.client_height as f32,
+            self.tab_line_height(),
         )
     }
 
@@ -594,6 +610,10 @@ impl App {
             if let Some(r) = self.renderer.as_mut() {
                 r.set_font(&f);
             }
+        }
+        if let Some(r) = self.renderer.as_mut() {
+            // The tab bar has its OWN font, decoupled from the terminal font.
+            r.set_tab_font(&cfg.tab_font);
         }
         if let Some(r) = self.renderer.as_mut() {
             r.update_theme(&cfg.theme);

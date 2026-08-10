@@ -280,6 +280,9 @@ pub struct Config {
     pub behavior: Behavior,
     pub display: Display,
     pub font: Font,
+    /// The tab bar's own font, independent of [`Config::font`]: resizing the
+    /// terminal font never reshapes the tab bar text (and vice versa).
+    pub tab_font: Font,
     /// Builtin name (`"yakuake"` / `"xterm"`) or a Windows Terminal scheme name.
     pub theme_name: String,
     /// The resolved final theme (overrides already applied).
@@ -313,6 +316,7 @@ impl Config {
             behavior: Behavior::default(),
             display: Display::default(),
             font: Font::default(),
+            tab_font: Font::default(),
             theme_name: "yakuake".to_string(),
             theme: Theme::default_dark(),
             scrollback: 10000,

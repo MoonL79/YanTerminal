@@ -286,6 +286,10 @@ impl SettingsPanel {
                 v.push(field("font.family", "字体", FieldValue::Text(c.font.family.clone()), ValueKind::Text, false, None));
                 v.push(field("font.size", "字号", FieldValue::Num(c.font.size), ValueKind::Num(6.0, 32.0), false, None));
                 v.push(field("font.weight", "字重", FieldValue::Num(c.font.weight as f32), ValueKind::Num(100.0, 900.0), false, None));
+                // The tab bar has its OWN font, independent of the terminal's:
+                // changing font.size/zoom never reshapes the tab text.
+                v.push(field("tab_font.family", "标签栏字体", FieldValue::Text(c.tab_font.family.clone()), ValueKind::Text, false, None));
+                v.push(field("tab_font.size", "标签栏字号", FieldValue::Num(c.tab_font.size), ValueKind::Num(6.0, 32.0), false, None));
                 v.push(field("theme.name", "配色主题", FieldValue::Text(c.theme_name.clone()), ValueKind::Text, false, None));
                 v.push(field("background.opacity", "背景不透明度", FieldValue::Num(c.background.opacity as f32), ValueKind::Num(0.0, 100.0), false, None));
                 v.push(field("background.image", "背景图片", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::File, false, None));
@@ -542,6 +546,8 @@ impl SettingsPanel {
             (Category::Appearance, "font.family", FieldValue::Text(s)) => self.config.font.family = s,
             (Category::Appearance, "font.size", FieldValue::Num(n)) => self.config.font.size = n,
             (Category::Appearance, "font.weight", FieldValue::Num(n)) => self.config.font.weight = n as u16,
+            (Category::Appearance, "tab_font.family", FieldValue::Text(s)) => self.config.tab_font.family = s,
+            (Category::Appearance, "tab_font.size", FieldValue::Num(n)) => self.config.tab_font.size = n,
             (Category::Appearance, "theme.name", FieldValue::Text(s)) => self.config.theme_name = s,
             (Category::Appearance, "background.opacity", FieldValue::Num(n)) => self.config.background.opacity = n as u8,
             (Category::Appearance, "background.image", FieldValue::Text(s)) => {
@@ -847,8 +853,9 @@ mod tests {
         p2.set_category(Category::Appearance);
         let f = p2.fields();
         let count = f.len();
-        // 7 non-color rows + 5 simple colors + 16 ANSI + 4 tab_bar.
-        assert_eq!(count, 7 + 5 + 16 + 4);
+        // 9 non-color rows (3 terminal font + 2 tab font + theme + 3 bg) +
+        // 5 simple colors + 16 ANSI + 4 tab_bar.
+        assert_eq!(count, 9 + 5 + 16 + 4);
         let colors: Vec<&str> = f.iter().filter(|x| matches!(x.kind, ValueKind::Color)).map(|x| x.key.as_str()).collect();
         assert_eq!(colors.len(), 25);
         assert!(colors.contains(&"normal.red"));
@@ -896,9 +903,9 @@ mod tests {
         assert!(p.editing().is_none());
         // background.image (Appearance) is also a File row (#58).
         p.set_category(Category::Appearance);
-        assert!(matches!(p.fields()[5].kind, ValueKind::File));
-        p.set_focus(5); // Appearance row 5 == background.image
-        assert_eq!(p.handle_key(0x0D, false, false, false), PanelKeyResult::PickFile(5));
+        assert!(matches!(p.fields()[7].kind, ValueKind::File));
+        p.set_focus(7); // Appearance row 7 == background.image
+        assert_eq!(p.handle_key(0x0D, false, false, false), PanelKeyResult::PickFile(7));
         assert!(p.editing().is_none());
     }
 
@@ -909,6 +916,30 @@ mod tests {
         p.set_focus(0); // shell.command
         p.set_field_text(0, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".into());
         assert_eq!(p.config().shell.command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    }
+
+    #[test]
+    fn tab_font_rows_edit_only_the_tab_font() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::Appearance);
+        // Appearance rows 3/4 == tab_font.family / tab_font.size.
+        p.set_focus(3);
+        p.handle_key(0x0D, false, false, false); // start editing
+        for vk in ['S' as u16, 'E' as u16, 'G' as u16, 'O' as u16, 'E' as u16, ' ' as u16, 'U' as u16, 'I' as u16] {
+            p.handle_key(vk, false, false, false);
+        }
+        p.handle_key(0x0D, false, false, false); // commit
+        assert_eq!(p.config().tab_font.family, "segoe ui");
+        assert_eq!(p.config().font.family, "Consolas"); // terminal font untouched
+        // size row: 10
+        p.set_focus(4);
+        p.handle_key(0x0D, false, false, false);
+        for vk in ['1' as u16, '0' as u16] {
+            p.handle_key(vk, false, false, false);
+        }
+        p.handle_key(0x0D, false, false, false);
+        assert_eq!(p.config().tab_font.size, 10.0);
+        assert_eq!(p.config().font.size, 12.0); // terminal size untouched
     }
 
     #[test]
@@ -1000,7 +1031,7 @@ mod tests {
     fn color_edit_parses_hex_and_rejects_bad() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::Appearance);
-        p.set_focus(7); // "background" is the 8th row (0-based 7)
+        p.set_focus(9); // "background" is the 10th row (0-based 9)
         p.handle_key(0x0D, false, false, false);
         for c in "#00ff00".chars() {
             let vk = match c {
@@ -1013,7 +1044,7 @@ mod tests {
         p.handle_key(0x0D, false, false, false);
         assert_eq!(p.config().theme.background, Rgb::new(0x00, 0xff, 0x00));
         // Bad hex stays in edit mode with an error.
-        p.set_focus(7);
+        p.set_focus(9);
         p.handle_key(0x0D, false, false, false);
         for c in "xyz".chars() {
             p.handle_key(c as u16, false, false, false);
@@ -1055,7 +1086,7 @@ mod tests {
     #[test]
     fn wheel_and_click_hit_testing() {
         let mut p = open_panel(&default_config());
-        p.set_category(Category::Appearance); // 32 rows
+        p.set_category(Category::Appearance); // 34 rows
         p.set_viewport(5);
         // Wheel down scrolls.
         assert_eq!(p.scroll(), 0);

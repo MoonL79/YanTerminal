@@ -101,6 +101,21 @@ impl FontEngine {
     }
 }
 
+/// Build a text format + cell metrics for the tab-bar font from an existing
+/// DirectWrite factory (the terminal engine's shared one — no second factory
+/// is needed, [`IDWriteTextFormat`] keeps its own reference alive).
+///
+/// The tab bar has its OWN font, independent of the terminal font, so it needs
+/// its own format + measured line height even though it shares the factory.
+pub fn tab_font_engine(
+    font: &Font,
+    factory: &IDWriteFactory,
+) -> io::Result<(IDWriteTextFormat, TextMetrics)> {
+    let format = create_text_format(factory, font)?;
+    let metrics = measure_with_format(font, factory, &format)?;
+    Ok((format, metrics))
+}
+
 /// Create an [`IDWriteTextFormat`] for the given font using the system font
 /// collection.
 fn create_text_format(factory: &IDWriteFactory, font: &Font) -> io::Result<IDWriteTextFormat> {
@@ -265,4 +280,5 @@ mod tests {
         assert!(engine.cell_for(engine.metrics.cell_width * 2.0) >= 2.0);
         assert_eq!(engine.cell_for(engine.metrics.cell_width / 2.0), 1.0);
     }
+
 }

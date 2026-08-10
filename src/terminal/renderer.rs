@@ -39,7 +39,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
 use windows::Win32::Graphics::DirectWrite::{
-    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout,
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextFormat, IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
@@ -52,10 +52,10 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
-use crate::config::model::{Background, Rgb, Theme};
+use crate::config::model::{Background, Font, Rgb, Theme};
 use crate::tabs::bar::TabBarCell;
 use crate::terminal::background::BackgroundLayer;
-use crate::terminal::font::FontEngine;
+use crate::terminal::font::{tab_font_engine, FontEngine, TextMetrics};
 
 /// Number of buffers in the flip-model composition swap chain.
 const BUFFER_COUNT: u32 = 2;
@@ -75,8 +75,15 @@ pub struct Renderer {
     dcomp_target: IDCompositionTarget,
     /// Root visual whose content is the swap chain.
     dcomp_visual: IDCompositionVisual,
-    /// Font engine (factories + text format + cell metrics).
+    /// Font engine (factories + text format + cell metrics) for the terminal.
     font: FontEngine,
+    /// The tab bar's own text format, independent of `font` (its own family /
+    /// size from `Config::tab_font`). Zoom and terminal-font changes never
+    /// touch it.
+    tab_format: IDWriteTextFormat,
+    /// Measured line height of the tab font; drives the tab-bar thickness so a
+    /// larger tab font grows the bar instead of clipping the titles.
+    tab_metrics: TextMetrics,
     /// Current theme; the fallback for any color the live palette does not carry.
     theme: Theme,
     /// Synthesized background (solid color + optional image under one opacity).
@@ -153,6 +160,7 @@ impl Renderer {
     pub fn new(
         hwnd: HWND,
         font: &FontEngine,
+        tab_font: &Font,
         theme: &Theme,
         background: &Background,
     ) -> io::Result<Renderer> {
@@ -227,6 +235,10 @@ impl Renderer {
         // a configured image is decoded to a bitmap once (not per frame).
         let background_layer = BackgroundLayer::load(background, theme.background, &d2d_ctx);
 
+        // The tab bar text format + line height: built from the tab bar's OWN
+        // font on the shared factory (no second DirectWrite factory needed).
+        let (tab_format, tab_metrics) = tab_font_engine(tab_font, &font.factory)?;
+
         Ok(Renderer {
             d2d_ctx,
             render_target,
@@ -240,6 +252,8 @@ impl Renderer {
                 text_format: font.text_format.clone(),
                 metrics: font.metrics,
             },
+            tab_format,
+            tab_metrics,
             theme: theme.clone(),
             background: background_layer,
             size: (px_w as f32, px_h as f32),
@@ -421,14 +435,16 @@ impl Renderer {
             // to the space between the pad and the close button, forced onto a
             // single line (NO_WRAP) and drawn clipped (CLIP) so a long title
             // truncates at the cell edge instead of bleeding into the
-            // neighboring cells or past the bar.
+            // neighboring cells or past the bar. The tab font (`self.tab_format`)
+            // is INDEPENDENT of the terminal font: zoom and font.size edits
+            // never reshape the tab bar text.
             if !cell.title.is_empty() {
                 // At least 1.0: DWrite's CreateTextLayout needs a valid (>=0)
                 // box, and a sub-pixel cell should just render no title.
                 let title_w = (cw - 4.0 - 14.0).max(1.0);
                 let text: Vec<u16> = cell.title.encode_utf16().collect();
                 let layout: IDWriteTextLayout = unsafe {
-                    self.font.factory.CreateTextLayout(&text, &self.font.text_format, title_w, ch)
+                    self.font.factory.CreateTextLayout(&text, &self.tab_format, title_w, ch)
                 }
                 .map_err(to_io)?;
                 unsafe { let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
@@ -447,7 +463,7 @@ impl Renderer {
             let close_layout: IDWriteTextLayout = unsafe {
                 self.font
                     .factory
-                    .CreateTextLayout(&close_text, &self.font.text_format, 14.0, ch)
+                    .CreateTextLayout(&close_text, &self.tab_format, 14.0, ch)
             }
             .map_err(to_io)?;
             unsafe {
@@ -655,11 +671,21 @@ impl Renderer {
         self.font.metrics
     }
 
+    /// The tab bar's measured line height — the thickness driver for the bar.
+    ///
+    /// Independent of [`Self::metrics`]: a bigger terminal font never grows the
+    /// tab bar, and a bigger tab font does (so titles don't clip).
+    pub fn tab_metrics(&self) -> crate::terminal::font::TextMetrics {
+        self.tab_metrics
+    }
+
     /// Replace the font engine (factories + text format + metrics) with `font`.
     ///
     /// Used by zoom to rebuild the engine at a new point size. The DirectWrite /
     /// Direct2D factories are shared COM handles (cloning them keeps both
     /// engines alive), so only the cached text format and cell metrics differ.
+    /// The TAB bar format is deliberately left untouched: zoom only affects
+    /// terminal text.
     pub fn set_font(&mut self, font: &FontEngine) {
         self.font = FontEngine {
             factory: font.factory.clone(),
@@ -667,6 +693,18 @@ impl Renderer {
             text_format: font.text_format.clone(),
             metrics: font.metrics,
         };
+    }
+
+    /// Rebuild the tab bar's text format + line height from `tab_font`.
+    ///
+    /// Called when settings are saved (the tab font is configurable). Uses the
+    /// current shared DirectWrite factory; a bad family degrades to the
+    /// documented heuristic metrics rather than failing.
+    pub fn set_tab_font(&mut self, tab_font: &Font) {
+        if let Ok((format, metrics)) = tab_font_engine(tab_font, &self.font.factory) {
+            self.tab_format = format;
+            self.tab_metrics = metrics;
+        }
     }
 }
 

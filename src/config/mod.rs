@@ -77,6 +77,7 @@ struct ConfigFile {
     behavior: Behavior,
     display: Display,
     font: Font,
+    tab_font: Font,
     theme_name: String,
     scrollback: usize,
     tab_dock: Dock,
@@ -94,6 +95,7 @@ impl Default for ConfigFile {
             behavior: Behavior::default(),
             display: Display::default(),
             font: Font::default(),
+            tab_font: Font::default(),
             theme_name: "yakuake".to_string(),
             scrollback: 10000,
             tab_dock: Dock::Top,
@@ -182,6 +184,7 @@ fn assemble(
         behavior: file.behavior,
         display: file.display,
         font: file.font,
+        tab_font: file.tab_font,
         theme_name: file.theme_name,
         theme,
         scrollback: file.scrollback,
@@ -229,6 +232,7 @@ struct ConfigFileWrite {
     behavior: Behavior,
     display: Display,
     font: Font,
+    tab_font: Font,
     theme: ThemeWrite,
     keybindings: BTreeMap<String, String>,
 }
@@ -265,6 +269,7 @@ pub fn to_toml_string(cfg: &Config) -> String {
         behavior: cfg.behavior.clone(),
         display: cfg.display.clone(),
         font: cfg.font.clone(),
+        tab_font: cfg.tab_font.clone(),
         theme: ThemeWrite {
             name: cfg.theme_name.clone(),
             colors: theme_colors_map(&cfg.theme),
@@ -440,6 +445,9 @@ default_screen = 1
 [font]
 family = "Cascadia Mono"
 size = 13.0
+[tab_font]
+family = "Segoe UI"
+size = 10.0
 [theme]
 name = "xterm"
 [theme.colors]
@@ -461,6 +469,8 @@ new_tab = "ctrl+shift+n"
         assert!(!cfg.behavior.auto_hide_on_focus_lost);
         assert_eq!(cfg.display.default_screen, 1);
         assert_eq!(cfg.font.size, 13.0);
+        assert_eq!(cfg.tab_font.family, "Segoe UI");
+        assert_eq!(cfg.tab_font.size, 10.0);
         assert_eq!(cfg.theme_name, "xterm");
         assert_eq!(cfg.theme.background, Rgb::new(0x01, 0x02, 0x03));
         assert_eq!(cfg.theme.normal[1], Rgb::new(0x04, 0x05, 0x06));
@@ -480,6 +490,8 @@ new_tab = "ctrl+shift+n"
         assert_eq!(cfg2.display.default_screen, 1);
         assert_eq!(cfg2.font.family, "Cascadia Mono");
         assert_eq!(cfg2.font.size, 13.0);
+        assert_eq!(cfg2.tab_font.family, "Segoe UI");
+        assert_eq!(cfg2.tab_font.size, 10.0);
         assert_eq!(cfg2.theme_name, "xterm");
         assert_eq!(cfg2.theme.background, Rgb::new(0x01, 0x02, 0x03));
         assert_eq!(cfg2.theme.normal[1], Rgb::new(0x04, 0x05, 0x06));
@@ -497,6 +509,8 @@ new_tab = "ctrl+shift+n"
         assert_eq!(cfg2.tab_dock, Dock::Top);
         assert_eq!(cfg2.window_dock, Dock::Top);
         assert!(!cfg2.full_height);
+        assert_eq!(cfg2.tab_font.family, "Consolas");
+        assert_eq!(cfg2.tab_font.size, 12.0);
         assert_eq!(cfg2.scrollback, 10000);
         assert!(cfg2.keybindings.is_empty());
         assert_eq!(cfg2.theme_name, "yakuake");

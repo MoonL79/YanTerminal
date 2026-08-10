@@ -13,12 +13,22 @@
 
 use crate::config::model::Dock;
 
-/// Tab-bar thickness per grid row for Top/Bottom docks, in DIPs.
-pub const TAB_BAR_ROW_H: f32 = 24.0;
-/// Tab-bar thickness per grid column for Left/Right docks, in DIPs.
+/// Reference tab-bar text line height (DIPs) that the fixed bar dimensions
+/// below are tuned for — the default 12pt terminal font measures ≈24px. The
+/// actual bar thickness scales from the CONFIGURED tab font's line height, so
+/// a larger tab font grows the bar instead of clipping the titles.
+pub const REF_TAB_LINE_H: f32 = 24.0;
+/// Tab-bar thickness per grid column for Left/Right docks at the reference
+/// line height.
 pub const TAB_BAR_COL_W: f32 = 120.0;
 /// Close "×" hit box: a square in the top-right corner of a tab cell.
 pub const CLOSE_BUTTON_SIZE: f32 = 14.0;
+
+/// Scale the reference bar dimensions to the tab font's actual line height.
+/// Never shrinks below the tuned value (a smaller tab font keeps the layout).
+pub fn tab_scale(tab_line_h: f32) -> f32 {
+    (tab_line_h / REF_TAB_LINE_H).max(1.0)
+}
 
 /// A tab as the renderer's tab bar draws it, in matrix order (id + title +
 /// active flag). Rectangles are attached by [`tab_cells`], which needs the
@@ -46,38 +56,42 @@ pub struct TabBarCell {
 
 /// Split the client area into `(tab_rect, terminal_rect)` for the dock.
 ///
-/// Top/Bottom bars are `dims.0` rows of `TAB_BAR_ROW_H`; Left/Right bars are
-/// `dims.1` columns of `TAB_BAR_COL_W`. The terminal takes the remaining space
-/// (clamped to zero if the bar would exceed the client).
+/// Top/Bottom bars are `dims.0` rows of `tab_line_h` (the tab font's measured
+/// line height — [`REF_TAB_LINE_H`] at the reference); Left/Right bars are
+/// `dims.1` columns of `TAB_BAR_COL_W × tab_scale(tab_line_h)`. The terminal
+/// takes the remaining space (clamped to zero if the bar would exceed the
+/// client).
 pub fn layout_rects(
     dock: Dock,
     dims: (usize, usize),
     client_w: f32,
     client_h: f32,
+    tab_line_h: f32,
 ) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
     let (rows, cols) = dims;
+    let row_h = tab_line_h.max(1.0);
     match dock {
         Dock::Top => {
-            let bar_h = rows as f32 * TAB_BAR_ROW_H;
+            let bar_h = rows as f32 * row_h;
             let tab = (0.0, 0.0, client_w, bar_h);
             let term = (0.0, bar_h, client_w, (client_h - bar_h).max(0.0));
             (tab, term)
         }
         Dock::Bottom => {
-            let bar_h = rows as f32 * TAB_BAR_ROW_H;
+            let bar_h = rows as f32 * row_h;
             let y = (client_h - bar_h).max(0.0);
             let tab = (0.0, y, client_w, bar_h);
             let term = (0.0, 0.0, client_w, y);
             (tab, term)
         }
         Dock::Left => {
-            let bar_w = cols as f32 * TAB_BAR_COL_W;
+            let bar_w = cols as f32 * TAB_BAR_COL_W * tab_scale(tab_line_h);
             let tab = (0.0, 0.0, bar_w, client_h);
             let term = (bar_w, 0.0, (client_w - bar_w).max(0.0), client_h);
             (tab, term)
         }
         Dock::Right => {
-            let bar_w = cols as f32 * TAB_BAR_COL_W;
+            let bar_w = cols as f32 * TAB_BAR_COL_W * tab_scale(tab_line_h);
             let x = (client_w - bar_w).max(0.0);
             let tab = (x, 0.0, bar_w, client_h);
             let term = (0.0, 0.0, x, client_h);
@@ -188,28 +202,28 @@ mod tests {
 
     #[test]
     fn layout_rects_top_single_row() {
-        let (tab, term) = layout_rects(Dock::Top, (1, 3), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Top, (1, 3), 800.0, 600.0, 24.0);
         assert_eq!(tab, (0.0, 0.0, 800.0, 24.0));
         assert_eq!(term, (0.0, 24.0, 800.0, 576.0));
     }
 
     #[test]
     fn layout_rects_bottom_single_row() {
-        let (tab, term) = layout_rects(Dock::Bottom, (1, 3), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Bottom, (1, 3), 800.0, 600.0, 24.0);
         assert_eq!(tab, (0.0, 576.0, 800.0, 24.0));
         assert_eq!(term, (0.0, 0.0, 800.0, 576.0));
     }
 
     #[test]
     fn layout_rects_left_single_column() {
-        let (tab, term) = layout_rects(Dock::Left, (3, 1), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Left, (3, 1), 800.0, 600.0, 24.0);
         assert_eq!(tab, (0.0, 0.0, 120.0, 600.0));
         assert_eq!(term, (120.0, 0.0, 680.0, 600.0));
     }
 
     #[test]
     fn layout_rects_right_single_column() {
-        let (tab, term) = layout_rects(Dock::Right, (3, 1), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Right, (3, 1), 800.0, 600.0, 24.0);
         assert_eq!(tab, (680.0, 0.0, 120.0, 600.0));
         assert_eq!(term, (0.0, 0.0, 680.0, 600.0));
     }
@@ -217,7 +231,7 @@ mod tests {
     #[test]
     fn layout_rects_top_multi_row() {
         // 2 rows × 4 cols → a 48px-tall bar across the top.
-        let (tab, term) = layout_rects(Dock::Top, (2, 4), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Top, (2, 4), 800.0, 600.0, 24.0);
         assert_eq!(tab, (0.0, 0.0, 800.0, 48.0));
         assert_eq!(term, (0.0, 48.0, 800.0, 552.0));
     }
@@ -225,16 +239,37 @@ mod tests {
     #[test]
     fn layout_rects_left_multi_column() {
         // 3 rows × 2 cols → a 240px-wide bar on the left.
-        let (tab, term) = layout_rects(Dock::Left, (3, 2), 800.0, 600.0);
+        let (tab, term) = layout_rects(Dock::Left, (3, 2), 800.0, 600.0, 24.0);
         assert_eq!(tab, (0.0, 0.0, 240.0, 600.0));
         assert_eq!(term, (240.0, 0.0, 560.0, 600.0));
     }
 
     #[test]
     fn layout_rects_bar_thicker_than_client_clamps_terminal() {
-        let (tab, term) = layout_rects(Dock::Top, (5, 4), 100.0, 50.0);
+        let (tab, term) = layout_rects(Dock::Top, (5, 4), 100.0, 50.0, 24.0);
         assert_eq!(tab.3, 120.0); // 5 rows × 24
         assert_eq!(term.3, 0.0); // terminal height clamped to zero
+    }
+
+    #[test]
+    fn tab_line_height_scales_bar_thickness() {
+        // The reference line height reproduces the legacy constants exactly.
+        let (tab, _) = layout_rects(Dock::Left, (3, 1), 800.0, 600.0, 24.0);
+        assert_eq!(tab, (0.0, 0.0, 120.0, 600.0));
+        // A bigger tab font thickens Top bars (rows of the tab line height)…
+        let (tab, term) = layout_rects(Dock::Top, (1, 4), 800.0, 600.0, 36.0);
+        assert_eq!(tab, (0.0, 0.0, 800.0, 36.0));
+        assert_eq!(term, (0.0, 36.0, 800.0, 564.0));
+        // …and widens Left/Right bars proportionally (120 × 36/24 = 180).
+        let (tab, term) = layout_rects(Dock::Left, (3, 1), 800.0, 600.0, 36.0);
+        assert_eq!(tab, (0.0, 0.0, 180.0, 600.0));
+        assert_eq!(term, (180.0, 0.0, 620.0, 600.0));
+        // A smaller tab font keeps the tuned minimum (scale never < 1.0).
+        let (tab, _) = layout_rects(Dock::Left, (3, 1), 800.0, 600.0, 16.0);
+        assert_eq!(tab, (0.0, 0.0, 120.0, 600.0));
+        // Bottom rows grow upward from the reference line height.
+        let (tab, _) = layout_rects(Dock::Bottom, (1, 4), 800.0, 600.0, 30.0);
+        assert_eq!(tab, (0.0, 570.0, 800.0, 30.0));
     }
 
     #[test]
