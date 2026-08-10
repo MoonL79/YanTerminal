@@ -366,7 +366,14 @@ impl App {
                 (cols, rows),
             );
         }
-        self.manager.set_cells(cols, rows);
+        // During a drop-down slide the WM_SIZE that drives relayout is the
+        // window at a transient height, down to a single row. Resizing the
+        // ConPTY to those snapshots makes a TUI shell full-redraw on each one
+        // and erase the visible history; the emulation grid still follows the
+        // window (its resize preserves content), but the shell's size is held
+        // until the slide lands, then synced once at the final size.
+        let resize_pty = !self.dropdown.animating(Instant::now());
+        self.manager.set_cells(cols, rows, resize_pty);
         unsafe {
             let _ = InvalidateRect(Some(self.hwnd), None, true);
         }

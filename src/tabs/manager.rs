@@ -63,6 +63,11 @@ pub struct TabManager {
     pids: HashMap<u32, TabId>,
     /// Current terminal grid size `(cols, rows)`, applied to every new tab.
     cells: (usize, usize),
+    /// The last size the ConPTYs were actually resized to. `set_cells` with
+    /// `resize_pty` holds the PTY at this size (skipping `ResizePseudoConsole`
+    /// when the requested size matches) so transient sizes — the drop-down
+    /// slide's 1-row snapshots — never reach the shell.
+    last_pty_cells: (usize, usize),
     /// When titles were last refreshed (throttles [`Self::poll_titles`]).
     last_title_poll: Instant,
     /// Window the ConPTY reader threads post wake-up messages to.
@@ -96,6 +101,7 @@ impl TabManager {
             tab_map: HashMap::new(),
             pids: HashMap::new(),
             cells: (80, 24),
+            last_pty_cells: (80, 24),
             last_title_poll: Instant::now(),
             hwnd,
             tx,
@@ -111,21 +117,35 @@ impl TabManager {
         Ok(mgr)
     }
 
-    /// Apply a new terminal grid size: resize EVERY tab's pane and PTY.
+    /// Apply a new terminal grid size to every tab.
     ///
     /// A background tab switched to after a zoom / window-resize must keep a
     /// correct grid — if only the active tab were resized, the shell in a
     /// background tab would wrap at the old width and its content would render
-    /// at the wrong size when focused. Early-returns when the size is
-    /// unchanged (the common no-op path on every `WM_SIZE` / zoom tick).
-    pub fn set_cells(&mut self, cols: usize, rows: usize) {
-        if self.cells == (cols, rows) {
-            return;
+    /// at the wrong size when focused.
+    ///
+    /// `resize_pty` separates the emulation grid from the ConPTY: the pane's
+    /// grid always follows the new size (alacritty's resize preserves content
+    /// in scrollback), but the shell is only told when `resize_pty` is true.
+    /// Transient sizes — the drop-down slide's shrinking snapshots during a
+    /// collapse/expand — must NOT reach the shell: a TUI shell (elvish) treats
+    /// every ConPTY resize as a full-screen redraw that erases its visible
+    /// history. The caller passes `false` while the slide runs and resyncs
+    /// with `true` once it settles (see `App::relayout`). The PTY is still
+    /// skipped when the size is unchanged, so a settled re-layout at the same
+    /// size (the common collapse→reopen case) sends nothing to the shell.
+    pub fn set_cells(&mut self, cols: usize, rows: usize, resize_pty: bool) {
+        if self.cells != (cols, rows) {
+            self.cells = (cols, rows);
+            for tab in self.tab_map.values_mut() {
+                tab.pane.resize(cols, rows);
+            }
         }
-        self.cells = (cols, rows);
-        for tab in self.tab_map.values_mut() {
-            tab.pane.resize(cols, rows);
-            let _ = tab.pty.resize(cols as u16, rows as u16);
+        if resize_pty && self.last_pty_cells != (cols, rows) {
+            self.last_pty_cells = (cols, rows);
+            for tab in self.tab_map.values_mut() {
+                let _ = tab.pty.resize(cols as u16, rows as u16);
+            }
         }
     }
 
@@ -375,6 +395,154 @@ fn shell_basename(command: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    /// Feed channel events into the manager until `predicate(pane)` holds or
+    /// the timeout elapses. Returns whether the predicate held.
+    ///
+    /// Drives the same wiring the app uses: every `PtyEvent::Data` chunk goes
+    /// through `TabManager::on_data`, which feeds the pane and answers the
+    /// shell's CPR query (the reply that keeps a ConPTY cmd session alive).
+    fn pump_until(
+        mgr: &mut TabManager,
+        rx: &mpsc::Receiver<PtyEvent>,
+        predicate: impl Fn(&TabManager) -> bool,
+        timeout: Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        while !predicate(mgr) && Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(PtyEvent::Data { bytes, .. }) => {
+                    let Some(id) = mgr.active_id() else { return false };
+                    mgr.on_data(id, &bytes);
+                }
+                Ok(PtyEvent::Exited { .. }) => return predicate(mgr),
+                Err(_) => {}
+            }
+        }
+        predicate(mgr)
+    }
+
+    /// Drain the channel for `dur`, feeding every chunk to the active pane —
+    /// lets a shell react to a resize and its re-render arrive before we assert.
+    fn drain(mgr: &mut TabManager, rx: &mpsc::Receiver<PtyEvent>, dur: Duration) {
+        let deadline = Instant::now() + dur;
+        while Instant::now() < deadline {
+            match rx.recv_timeout(Duration::from_millis(25)) {
+                Ok(PtyEvent::Data { bytes, .. }) => {
+                    let Some(id) = mgr.active_id() else { return };
+                    mgr.on_data(id, &bytes);
+                }
+                Ok(PtyEvent::Exited { .. }) | Err(_) => return,
+            }
+        }
+    }
+
+    /// The active pane's visible rows as full-width text lines.
+    fn pane_visible_text(mgr: &TabManager) -> Vec<String> {
+        let pane = mgr.active_pane().expect("active pane");
+        let mut lines: Vec<String> = Vec::new();
+        let mut last_line: Option<i32> = None;
+        for item in pane.content().display_iter {
+            let line = item.point.line.0;
+            if last_line != Some(line) {
+                lines.push(String::new());
+                last_line = Some(line);
+            }
+            lines.last_mut().unwrap().push(item.cell.c);
+        }
+        lines
+    }
+
+    #[test]
+    #[ignore] // spawns a real Windows shell (cmd.exe)
+    fn slide_resize_storm_holds_pty_so_history_survives() {
+        // Task 54 reproduction. The drop-down slide fires ~18 WM_TIMER
+        // SetWindowPos calls in 150 ms; before the fix, `relayout` resized the
+        // ConPTY to every intermediate row count and back. cmd reflows its
+        // console buffer to the transient 1-row size, so reopening leaves a
+        // wiped screen ("只留下了一行空命令行"). The fix holds the PTY at the
+        // settled size during the slide and only resizes it once, after.
+        let (tx, rx) = mpsc::channel();
+        let mut mgr = TabManager::new(&Config::default_config(), HWND::default(), tx).unwrap();
+
+        // Give cmd its banner before typing anything.
+        assert!(
+            pump_until(&mut mgr, &rx, |m| {
+                pane_visible_text(m).iter().any(|l| l.contains("Microsoft"))
+            }, Duration::from_secs(15)),
+            "cmd banner did not appear"
+        );
+
+        // The storm heights a Top-docked slide passes through: collapse
+        // 25→1, reopen 1→25.
+        let storm: [usize; 14] = [24, 20, 15, 10, 5, 2, 1, 2, 5, 10, 15, 20, 24, 25];
+
+        // ---- Phase A: OLD behavior — the PTY follows every transient size. ----
+        let marker_a = run_history_command(&mut mgr, &rx, "OLD");
+        for &rows in &storm {
+            mgr.set_cells(80, rows, true);
+            drain(&mut mgr, &rx, Duration::from_millis(80));
+        }
+        let visible_a = pane_visible_text(&mgr);
+        assert!(
+            !visible_a.iter().any(|l| l.contains(&marker_a)),
+            "OLD path (pty resized during slide) should wipe visible history; \
+             marker {marker_a} still visible"
+        );
+        // cmd reflows its ConPTY buffer through the 1-row transient, and lines
+        // that don't fit are dropped outright — the history is destroyed, not
+        // just scrolled off. Scroll to the top: the marker must be gone.
+        mgr.active_mut().unwrap().pane.scroll_display(100000);
+        let scrolled_a = pane_visible_text(&mgr);
+        assert!(
+            !scrolled_a.iter().any(|l| l.contains(&marker_a)),
+            "OLD path (pty resized during slide) destroyed scrollback history too"
+        );
+        mgr.active_mut().unwrap().pane.scroll_display(-100000);
+
+        // ---- Phase B: NEW behavior — the PTY is held while the slide runs. ----
+        let marker_b = run_history_command(&mut mgr, &rx, "NEW");
+        // Capture the exact screen the user sees right before collapsing.
+        let before_b = pane_visible_text(&mgr);
+        assert!(before_b.iter().any(|l| l.contains(&marker_b)), "marker {marker_b} not on screen pre-storm");
+
+        for &rows in &storm {
+            mgr.set_cells(80, rows, false);
+            // Nothing reaches the shell, so nothing is re-rendered; drain only
+            // consumes straggler bytes (there should be none).
+            drain(&mut mgr, &rx, Duration::from_millis(80));
+        }
+        let visible_b = pane_visible_text(&mgr);
+        assert_eq!(
+            visible_b, before_b,
+            "NEW path (pty held during slide): reopening must restore the exact \
+             pre-collapse screen, marker {marker_b} moved"
+        );
+
+        let Some(mut tab) = mgr.active_mut() else { unreachable!() };
+        tab.pty.write(b"exit\r").ok();
+        tab.pty.shutdown();
+    }
+
+    /// Type a cmd line that prints one line per number up to `tag`, wait for
+    /// the last line, and return the marker text ("hist-<tag>-<n>") to look for.
+    fn run_history_command(mgr: &mut TabManager, rx: &mpsc::Receiver<PtyEvent>, tag: &str) -> String {
+        let marker = format!("hist-{tag}-120");
+        mgr.active_mut().unwrap().pty
+            .write(format!("for /L %i in (1,1,120) do @echo hist-{tag}-%i\r").as_bytes())
+            .unwrap();
+        assert!(
+            pump_until(mgr, rx, |m| {
+                pane_visible_text(m).iter().any(|l| l.contains(&marker))
+            }, Duration::from_secs(15)),
+            "history command output for {tag} did not appear"
+        );
+        // Let the trailing prompt settle before the storm starts.
+        drain(mgr, rx, Duration::from_millis(150));
+        marker
+    }
 
     #[test]
     fn pick_title_priority() {

@@ -259,6 +259,52 @@ mod tests {
         assert_eq!(p.content().display_iter.count(), 20 * 5);
     }
 
+    /// The visible rows as full-width text lines, top to bottom.
+    fn visible_text(p: &TerminalPane) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut last_line: Option<i32> = None;
+        for item in p.content().display_iter {
+            let line = item.point.line.0;
+            if last_line != Some(line) {
+                lines.push(String::new());
+                last_line = Some(line);
+            }
+            lines.last_mut().unwrap().push(item.cell.c);
+        }
+        lines
+    }
+
+    #[test]
+    fn resize_cycle_preserves_visible_content() {
+        // Task 54: collapsing the drop-down slides the window down to a
+        // 1-row sliver and reopening slides it back. The pane's grid keeps
+        // following the window (only the ConPTY is held during the slide —
+        // see `TabManager::set_cells`), so alacritty's content-preserving
+        // resize must survive the 25 → 1 → 25 round trip losslessly.
+        let mut p = TerminalPane::new(40, 25, 10000);
+        // 120 lines of output fill the 25-row screen and scroll into history.
+        for i in 0..120 {
+            p.feed(format!("line-{i:03}\r\n").as_bytes());
+        }
+        let before = visible_text(&p);
+        assert!(before.iter().any(|l| l.contains("line-119")), "last output line on screen");
+
+        p.resize(40, 1);
+        p.resize(40, 25);
+
+        let after = visible_text(&p);
+        assert_eq!(after, before, "pane-only resize cycle lost visible content");
+
+        // The scrollback survives the round trip too: scrolling up reaches the
+        // first output line again.
+        p.scroll_display(10000);
+        let scrolled = visible_text(&p);
+        assert!(
+            scrolled.iter().any(|l| l.contains("line-000")),
+            "pane-only resize cycle lost scrollback history"
+        );
+    }
+
     #[test]
     fn selection_linear_to_string() {
         // 20 columns keeps "hello world" on one line: indices 0..=4 = "hello".

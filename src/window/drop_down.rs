@@ -124,6 +124,16 @@ impl DropDown {
     pub fn collapsed(&self, now: Instant) -> bool {
         !self.visible && now.duration_since(self.anim_start).as_millis() >= self.anim_ms as u128
     }
+
+    /// True while the in/out slide is still interpolating (elapsed < anim_ms).
+    ///
+    /// During the slide the window is at a transient intermediate size; the
+    /// terminal grid must not push those transient dimensions to the shell
+    /// (see `App::relayout`), so callers use this to hold the PTY size until
+    /// the slide lands on its final rectangle.
+    pub fn animating(&self, now: Instant) -> bool {
+        now.duration_since(self.anim_start).as_millis() < self.anim_ms as u128
+    }
 }
 
 #[cfg(test)]
@@ -214,5 +224,17 @@ mod tests {
         d.visible = true;
         d.anim_start = start;
         assert!(!d.collapsed(start + Duration::from_millis(d.anim_ms)));
+    }
+
+    #[test]
+    fn animating_tracks_the_slide_window() {
+        // Mid-slide the drop-down is animating (callers hold the PTY size);
+        // once anim_ms elapses it is settled and PTY resize may resume.
+        let mut d = DropDown::new(Dock::Top);
+        let start = Instant::now();
+        d.anim_start = start;
+        assert!(d.animating(start), "at t=0 the slide is in progress");
+        assert!(d.animating(start + Duration::from_millis(d.anim_ms - 1)));
+        assert!(!d.animating(start + Duration::from_millis(d.anim_ms)), "settled at t>=anim_ms");
     }
 }
