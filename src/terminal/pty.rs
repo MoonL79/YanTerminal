@@ -1,12 +1,15 @@
-//! ConPTY pseudo-terminal wrapper with a reader thread.
+//! ConPTY pseudo-terminal wrapper with a reader thread and a child-exit
+//! watcher thread.
 //!
 //! This module owns a Windows pseudo console ([ConPTY]) and the pipes that
 //! carry the child process's input and output. Output is drained by a
 //! background reader thread that forwards every chunk through an
 //! [`std::sync::mpsc`] channel as [`PtyEvent::Data`], and posts the custom
-//! [`WM_APP_PTY_DATA`] window message to wake the UI thread. When the child
-//! exits, the reader thread sends [`PtyEvent::Exited`] (and posts
-//! [`WM_APP_PTY_EXITED`]).
+//! [`WM_APP_PTY_DATA`] window message to wake the UI thread. Process exit is
+//! reported as [`PtyEvent::Exited`] (and [`WM_APP_PTY_EXITED`]) by a dedicated
+//! watcher thread that waits on the child process handle: the ConPTY output
+//! pipe does not reliably reach EOF on exit, so the read loop alone cannot
+//! observe termination.
 //!
 //! Every event carries the child PID so the tab manager (Task 15) can route a
 //! background tab's output to the right pane and identify which tab exited.
@@ -27,10 +30,10 @@ use windows::Win32::System::Console::{
 };
 use windows::Win32::System::Pipes::CreatePipe;
 use windows::Win32::System::Threading::{
-    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+    CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, INFINITE,
     InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
     PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, STARTUPINFOEXW, STARTF_USESTDHANDLES,
-    UpdateProcThreadAttribute, CREATE_UNICODE_ENVIRONMENT,
+    UpdateProcThreadAttribute, WaitForSingleObject, CREATE_UNICODE_ENVIRONMENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
@@ -71,16 +74,15 @@ impl SendHwnd {
 
 /// A ConPTY-backed pseudo terminal running a child process.
 ///
-/// All fields are private. The reader thread owns the output side of the
-/// pipe; [`Self::spawn`] moves it into a background thread along with the
-/// channel sender and the window handle used for wake-up messages.
+/// All fields are private. Two background threads are spawned by
+/// [`Self::spawn`]: a child-exit watcher (waits on the process handle) and a
+/// reader (drains the output pipe). Both send [`PtyEvent`]s on the channel and
+/// post the wake-up window message.
 pub struct Pty {
     /// Write side of the input pipe; the child reads its stdin from here.
     writer: OwnedHandle,
     /// The pseudo console object.
     hpc: HPCON,
-    /// Handle to the child process (kept alive so we can observe it).
-    child: OwnedHandle,
     /// PID of the child process.
     pid: u32,
 }
@@ -89,10 +91,11 @@ impl Pty {
     /// Launch `command` with `args` in the current working directory `cwd`
     /// inside a new pseudo console sized `columns` x `rows`.
     ///
-    /// The reader thread is spawned before this function returns: every output
-    /// chunk is sent as [`PtyEvent::Data`] on `tx` and posted to `hwnd` via
-    /// [`WM_APP_PTY_DATA`]; process exit is reported as [`PtyEvent::Exited`]
-    /// (and [`WM_APP_PTY_EXITED`]).
+    /// Two threads are spawned before this function returns: a watcher that
+    /// waits on the child process handle and reports [`PtyEvent::Exited`] (and
+    /// posts [`WM_APP_PTY_EXITED`]) when it terminates, and a reader that
+    /// forwards every output chunk as [`PtyEvent::Data`] on `tx` and posts
+    /// [`WM_APP_PTY_DATA`] to `hwnd`.
     pub fn spawn(
         command: &str,
         args: &[String],
@@ -259,9 +262,29 @@ impl Pty {
             let child = OwnedHandle::from_raw_handle(process_info.hProcess.0);
             let pid = process_info.dwProcessId;
 
-            // 6. Reader thread: drain output_read, forward data on the channel
+            // 6. Child-exit watcher thread. The ConPTY output pipe does NOT
+            //    reliably reach EOF when the child exits (verified empirically:
+            //    ReadFile stays blocked on the output handle even after the
+            //    process is gone — the `--headless` conhost server keeps the
+            //    write end open for the life of the HPCON), so the reader alone
+            //    can never observe the exit. This thread waits on the process
+            //    handle and reports [`PtyEvent::Exited`] the moment it
+            //    terminates. `close_tab_by_pid` is idempotent, so the reader's
+            //    own EOF-based Exited (when the app shuts the PTY down) is a
+            //    harmless duplicate.
+            let hwnd_watch = SendHwnd(hwnd);
+            let tx_watch = tx.clone();
+            std::thread::spawn(move || {
+                let _ = WaitForSingleObject(HANDLE(child.as_raw_handle()), INFINITE);
+                let _ = tx_watch.send(PtyEvent::Exited { pid });
+                let _ =
+                    PostMessageW(Some(hwnd_watch.get()), WM_APP_PTY_EXITED, WPARAM(0), LPARAM(0));
+            });
+
+            // 7. Reader thread: drain output_read, forward data on the channel
             //    and wake the UI thread. `output_read` is moved into the thread
-            //    and closes when the thread ends.
+            //    and closes when the thread ends. The child handle is owned by
+            //    the watcher above, so this thread only ever sees the pipe.
             let hwnd = SendHwnd(hwnd);
             std::thread::spawn(move || {
                 let mut buf = [0u8; 8192];
@@ -296,7 +319,6 @@ impl Pty {
             Ok(Pty {
                 writer: input_write,
                 hpc,
-                child,
                 pid,
             })
         }
@@ -532,5 +554,249 @@ mod tests {
         );
 
         pty.write(b"exit\r").ok();
+    }
+
+    /// Whether a Win32 process with `pid` is still running (`STILL_ACTIVE`).
+    fn process_is_alive(pid: u32) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                Ok(h) => {
+                    let mut code: u32 = 0;
+                    let _ = GetExitCodeProcess(h, &mut code);
+                    let _ = CloseHandle(h);
+                    code == 259 // STILL_ACTIVE
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    /// Poll until `pid` is gone or `timeout` elapses. True once it is gone.
+    fn wait_process_dead(pid: u32, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            if !process_is_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        !process_is_alive(pid)
+    }
+
+    /// True once elvish has rendered its prompt into `out`. Elvish positions
+    /// its cursor on the prompt line with a CUP escape at the prompt column
+    /// (`ESC[<row>;6H`); the row depends on the daemon state (see the elvish
+    /// test below), so any row is accepted. `~>` and `❯` are text fallbacks.
+    fn elvish_prompt_rendered(out: &str) -> bool {
+        if out.contains("~>") || out.contains('❯') {
+            return true;
+        }
+        let b = out.as_bytes();
+        let mut i = 0;
+        while i + 3 < b.len() {
+            if b[i] == b'\x1b' && b[i + 1] == b'[' {
+                let mut j = i + 2;
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j + 2 < b.len() && b[j] == b';' && b[j + 1] == b'6' && b[j + 2] == b'H' {
+                    return true;
+                }
+                i = j;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Deterministic probe of the exit-detection path (#66): when the child
+    /// process exits, the reader thread must surface `PtyEvent::Exited` so the
+    /// app can close the tab. cmd is the simplest probe — type `exit`, confirm
+    /// the process actually terminates, then await the event.
+    #[test]
+    #[ignore] // needs a real Windows session; CI / headless environments may not run it
+    fn pty_reports_exit_when_cmd_exits() {
+        let (tx, rx) = mpsc::channel();
+        let pty = Pty::spawn("cmd.exe", &[], None, 80, 24, tx, HWND::default()).unwrap();
+        let pid = pty.child_pid();
+
+        // Wait for cmd's banner so `exit` lands at an interactive prompt.
+        let mut out = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.contains("Microsoft") && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { bytes, .. }) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains("\x1b[6n") {
+                        pty.write(b"\x1b[1;1R").ok();
+                    }
+                    out.push_str(&text);
+                }
+                Ok(PtyEvent::Exited { .. }) => break, // exited before the banner
+                Err(_) => {}
+            }
+        }
+        assert!(out.contains("Microsoft"), "cmd banner did not appear: {out:?}");
+
+        // Type exit, then confirm the child process really terminates.
+        pty.write(b"exit\r").ok();
+        assert!(
+            wait_process_dead(pid, std::time::Duration::from_secs(5)),
+            "cmd (pid {pid}) did not terminate after `exit`"
+        );
+
+        // The reader thread must now surface Exited.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut exited = false;
+        while !exited && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { .. }) => {}
+                Ok(PtyEvent::Exited { .. }) => exited = true,
+                Err(_) => {}
+            }
+        }
+        assert!(
+            exited,
+            "PtyEvent::Exited never arrived after cmd (pid {pid}) terminated"
+        );
+    }
+
+    /// Harshest possible exit: TerminateProcess the child outright. If the
+    /// reader thread still does not surface `PtyEvent::Exited`, the output-pipe
+    /// EOF alone cannot be trusted for exit detection and the reader must also
+    /// watch the child process handle (#66).
+    #[test]
+    #[ignore] // needs a real Windows session; CI / headless environments may not run it
+    fn pty_reports_exit_when_child_terminated() {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Threading::{
+            OpenProcess, TerminateProcess, PROCESS_TERMINATE,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let pty = Pty::spawn("cmd.exe", &[], None, 80, 24, tx, HWND::default()).unwrap();
+        let pid = pty.child_pid();
+
+        // Reach an interactive prompt (proves the ConPTY + CPR wiring works).
+        let mut out = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !out.contains("Microsoft") && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { bytes, .. }) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains("\x1b[6n") {
+                        pty.write(b"\x1b[1;1R").ok();
+                    }
+                    out.push_str(&text);
+                }
+                Ok(PtyEvent::Exited { .. }) => break,
+                Err(_) => {}
+            }
+        }
+        assert!(out.contains("Microsoft"), "cmd banner did not appear: {out:?}");
+
+        // Kill the child outright.
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, false, pid).expect("open child");
+            TerminateProcess(h, 0).expect("terminate child");
+            CloseHandle(h).expect("close handle");
+        }
+        assert!(
+            wait_process_dead(pid, std::time::Duration::from_secs(3)),
+            "child (pid {pid}) did not die after TerminateProcess"
+        );
+
+        // The reader thread must now surface Exited.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut got = false;
+        while !got && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { .. }) => {}
+                Ok(PtyEvent::Exited { .. }) => got = true,
+                Err(_) => {}
+            }
+        }
+        assert!(
+            got,
+            "PtyEvent::Exited never arrived after child (pid {pid}) was terminated"
+        );
+    }
+
+    /// The user's exact flow (#66): elvish at a prompt, Ctrl+D → the shell
+    /// exits → the reader must report `PtyEvent::Exited` so the app can close
+    /// the tab and collapse the drop-down.
+    #[test]
+    #[ignore] // needs a real Windows session (spawns the user's elvish)
+    fn pty_reports_exit_when_elvish_ctrl_d() {
+        let (tx, rx) = mpsc::channel();
+        let shell = r"C:\Users\LUOYINGYING\scoop\shims\elvish.exe";
+        let pty = Pty::spawn(shell, &[], None, 80, 24, tx, HWND::default()).unwrap();
+        let pid = pty.child_pid();
+
+        // Wait for elvish's rendered prompt, replying to its DSR query. Elvish
+        // blocks on the cursor report at startup, so the reply is load-bearing.
+        //
+        // The prompt is detected by the cursor-position (CUP) escape at the
+        // prompt column: elvish places the cursor on the prompt line at column 6
+        // (`ESC[<row>;6H`), and the row varies with whether the daemon was
+        // reachable. When the daemon is running the prompt sits on row 1; when
+        // it is not (ConPTY clients sit in a Job that forbids
+        // CREATE_BREAKAWAY_FROM_JOB, so elvish under ConPTY can never spawn its
+        // own daemon) elvish prints a "Daemon-related functions" notice that
+        // pushes the prompt down — row 7 for the standard notice. `~>` / `❯`
+        // are kept as text-marker fallbacks for default prompts.
+        let mut out = String::new();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !elvish_prompt_rendered(&out) && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { bytes, .. }) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    if text.contains("\x1b[6n") {
+                        pty.write(b"\x1b[1;1R").ok();
+                    }
+                    out.push_str(&text);
+                }
+                Ok(PtyEvent::Exited { .. }) => break,
+                Err(_) => {}
+            }
+        }
+        eprintln!(
+            "elvish startup ({} bytes): {:?}",
+            out.len(),
+            out.chars().take(200).collect::<String>()
+        );
+        assert!(
+            elvish_prompt_rendered(&out),
+            "elvish prompt did not appear; output: {:?}",
+            out.chars().take(220).collect::<String>()
+        );
+
+        // Ctrl+D (0x04) exits elvish at the prompt; fall back to `exit\r`.
+        pty.write(b"\x04").ok();
+        if !wait_process_dead(pid, std::time::Duration::from_secs(2)) {
+            pty.write(b"exit\r").ok();
+        }
+        assert!(
+            wait_process_dead(pid, std::time::Duration::from_secs(5)),
+            "elvish (pid {pid}) did not terminate after Ctrl+D"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut exited = false;
+        while !exited && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok(PtyEvent::Data { .. }) => {}
+                Ok(PtyEvent::Exited { .. }) => exited = true,
+                Err(_) => {}
+            }
+        }
+        assert!(
+            exited,
+            "PtyEvent::Exited never arrived after elvish (pid {pid}) exited"
+        );
     }
 }

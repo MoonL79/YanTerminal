@@ -662,6 +662,23 @@ pub unsafe extern "system" fn wndproc(
                         }
                         app.dropdown.toggle();
                         if expanding {
+                            // Expanding with zero tabs (closing the last tab
+                            // collapses the window): spawn one so the pane is
+                            // not left blank (#67).
+                            if app.manager.len() == 0 {
+                                // Size the new tab's ConPTY from the EXPANDED
+                                // grid, not the current one: `new_tab` reads
+                                // `manager.cells`, which at this instant is the
+                                // transient ~1-row size of the still-collapsed
+                                // window, and elvish exits immediately in a
+                                // 1-row ConPTY (#67). The slide's
+                                // `resize_pty=false` holds the PTY at the size
+                                // it was spawned with, so it stays at the
+                                // settled size.
+                                let (cols, rows) = app.expanded_cells();
+                                app.manager.set_cells(cols, rows, false);
+                                dispatch_app_action(hwnd, app, AppAction::NewTab);
+                            }
                             let _ = SetForegroundWindow(hwnd);
                         }
                     } else if wparam.0 as i32 == super::hotkey::SETTINGS_HOTKEY_ID {

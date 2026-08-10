@@ -25,10 +25,10 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW,
-    RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
-    WINEVENT_OUTOFCONTEXT, GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW, IDC_ARROW,
+    LoadCursorW, RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage,
+    EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT, GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -130,7 +130,12 @@ impl App {
             cbWndExtra: 0,
             hInstance: hinstance,
             hIcon: Default::default(),
-            hCursor: Default::default(),
+            // A NULL class cursor leaves the mouse pointer stuck on whatever
+            // was showing when it entered the window (a busy IDC_WAIT from app
+            // startup, since the wndproc never handles WM_SETCURSOR). Give the
+            // class an arrow so DefWindowProc's default WM_SETCURSOR shows the
+            // normal pointer over the terminal (#65).
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
             hbrBackground: Default::default(),
             lpszMenuName: PCWSTR::null(),
             lpszClassName: PCWSTR(class_name.as_ptr()),
@@ -432,6 +437,32 @@ impl App {
         let metrics = self.renderer.as_ref().map(|r| r.metrics());
         let (_, terminal_rect) = self.terminal_layout();
         match metrics {
+            Some(m) => grid_cells(terminal_rect.2 as i32, terminal_rect.3 as i32, &m),
+            None => (80, 24),
+        }
+    }
+
+    /// The grid the drop-down will have once its slide settles — the target
+    /// rectangle of the docked window, laid out and measured the same way
+    /// [`Self::terminal_cells`] measures the current client size.
+    ///
+    /// Used when a tab must be spawned mid-slide (F12 expand with zero tabs,
+    /// #67): `manager.cells` at that moment is the transient, ~1-row grid of
+    /// the still-collapsed window, and spawning a shell into a 1-row ConPTY
+    /// makes elvish exit immediately. Spawning at the settled size keeps the
+    /// new PTY at the final dimensions — the slide's `resize_pty=false` then
+    /// holds it there, exactly like an existing tab.
+    fn expanded_cells(&self) -> (usize, usize) {
+        let wa = hotkey::monitor_work_area(hotkey::window_monitor_id(self.hwnd));
+        let (_, _, w, h) = self.dropdown.target_rect(wa);
+        let (_, terminal_rect) = layout_rects(
+            self.manager.matrix.dock,
+            self.manager.matrix.dims(),
+            w as f32,
+            h as f32,
+            self.tab_line_height(),
+        );
+        match self.renderer.as_ref().map(|r| r.metrics()) {
             Some(m) => grid_cells(terminal_rect.2 as i32, terminal_rect.3 as i32, &m),
             None => (80, 24),
         }
