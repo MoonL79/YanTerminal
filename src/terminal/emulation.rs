@@ -224,6 +224,25 @@ mod tests {
     }
 
     #[test]
+    fn cjk_advances_cursor_by_two_cells() {
+        // A CJK char is 2 cells wide; the emulated cursor must advance 2
+        // columns per char, or every wide char echoed by the shell would leave
+        // the cursor drifting leftward by one column (accumulating).
+        let mut p = TerminalPane::new(40, 5, 100);
+        p.feed("你好".as_bytes());
+        assert_eq!(p.content().cursor.point.column.0, 4, "two CJK chars = 4 cells");
+        // The wide glyphs land in cells 0 and 2; cells 1 and 3 are the
+        // WIDE_CHAR_SPACER placeholders. The cursor sits after the last spacer.
+        let cells: Vec<char> = p.content().display_iter
+            .filter(|i| i.point.line.0 == 0)
+            .map(|i| i.cell.c)
+            .take(4)
+            .collect();
+        assert_eq!(cells[0], '你');
+        assert_eq!(cells[2], '好');
+    }
+
+    #[test]
     fn marks_damage_and_resets() {
         let mut p = pane();
         p.feed(b"x");

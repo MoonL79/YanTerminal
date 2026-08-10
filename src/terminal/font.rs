@@ -234,6 +234,29 @@ mod tests {
     }
 
     #[test]
+    fn cjk_glyph_layout_width_vs_cell() {
+        // Diagnose #52: does a CJK glyph actually occupy exactly 2 cells when
+        // drawn? cell_width is measured from "M" (~0.56 em in Consolas); a
+        // fallback CJK glyph advances 1.0 em. If the layout width is not ~2x
+        // cell_width, each wide char shifts subsequent drawing (and the gap
+        // between text and the grid-positioned cursor) by the difference.
+        let font = Font { family: "Consolas".into(), size: 12.0, weight: 400 };
+        let engine = FontEngine::new(&font).expect("create engine");
+        let cw = engine.metrics.cell_width;
+        let text: Vec<u16> = "你".encode_utf16().collect();
+        let layout: IDWriteTextLayout = unsafe {
+            engine.factory.CreateTextLayout(&text, &engine.text_format, f32::MAX, f32::MAX)
+        }
+        .expect("layout");
+        let mut m = DWRITE_TEXT_METRICS::default();
+        unsafe { layout.GetMetrics(&mut m) }.expect("metrics");
+        eprintln!("cell_width={cw} CJK_layout_width={} ratio={}", m.width, m.width / cw);
+        // Not asserted tightly — only that a CJK glyph is wider than one cell,
+        // which the emulation already guarantees (it advances the cursor by 2).
+        assert!(m.width > cw, "CJK glyph must be wider than one cell");
+    }
+
+    #[test]
     fn cell_for_counts_wide_glyphs() {
         let font = Font { family: "Consolas".into(), size: 12.0, weight: 400 };
         let engine = FontEngine::new(&font).expect("create engine");

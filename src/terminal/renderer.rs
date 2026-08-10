@@ -38,7 +38,9 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::DirectWrite::{DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout};
+use windows::Win32::Graphics::DirectWrite::{
+    DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout,
+};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -101,6 +103,10 @@ struct Run {
     cols: usize,
     /// Concatenated glyphs (one per spanned cell, minus wide-char spacers).
     text: String,
+    /// True for a standalone wide-glyph run: exactly one CJK glyph spanning
+    /// 2 cells (its own cell + the trailing `WIDE_CHAR_SPACER`). Drawn centered
+    /// in its 2-cell box so the glyph never drifts from its grid column.
+    wide: bool,
     /// The color / underline key the run was aggregated under.
     key: RunKey,
 }
@@ -714,17 +720,9 @@ fn collect_all_runs(
         let row = row as usize;
         let col = idx.point.column.0;
         let cell = &idx.cell;
-        // Wide-char spacers follow their wide glyph and carry no ink, but they
-        // DO occupy a grid column: the wide glyph spans 2 cells. Fold the
-        // spacer column into the current run's extent WITHOUT appending a text
-        // character, so the run's draw width and background fill cover the full
-        // 2-cell span (and DirectWrite does not wrap the wide glyph's tail).
+        // A WIDE_CHAR_SPACER carries no ink and is already accounted for by its
+        // wide glyph's run below; it adds no text, so just skip its column.
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-            if let Some(run) = current.as_mut() {
-                if run.line == row && run.start_col + run.cols == col {
-                    run.cols += 1;
-                }
-            }
             continue;
         }
         let mut key = RunKey {
@@ -744,8 +742,40 @@ fn collect_all_runs(
             }
         }
 
+        // A WIDE_CHAR glyph is the first cell of a 2-cell span (its own cell
+        // plus the trailing WIDE_CHAR_SPACER, skipped above). Emit it as a
+        // standalone run anchored to its grid column: `draw_run` lays it out in
+        // an exact 2-cell box. Drawn inline in a mixed run, the CJK fallback
+        // font's narrower advance (~1.8 cells vs the 2.0 cell grid span) would
+        // creep every later glyph left of its grid position — and the
+        // grid-positioned cursor right of the text — accumulating with each
+        // wide char (#52).
+        if cell.flags.contains(Flags::WIDE_CHAR) {
+            let finished = current.take();
+            if let Some(finished) = finished {
+                lines[finished.line].push(finished);
+            }
+            current = Some(Run {
+                line: row,
+                start_col: col,
+                cols: 2,
+                text: String::from(cell.c),
+                wide: true,
+                key,
+            });
+            continue;
+        }
+
         if let Some(run) = current.as_mut() {
-            if run.line == row && run.key == key && run.start_col + run.cols == col {
+            // A wide run is exactly one 2-cell glyph; the following narrow cell
+            // lands at `start_col + 2` and must NOT be absorbed into it (its
+            // extent happens to align, but the ink is centered in the 2-cell
+            // box, so merging would widen the box and shift the centering).
+            if !run.wide
+                && run.line == row
+                && run.key == key
+                && run.start_col + run.cols == col
+            {
                 run.text.push(cell.c);
                 run.cols += 1;
                 continue;
@@ -758,6 +788,7 @@ fn collect_all_runs(
             start_col: col,
             cols: 1,
             text: String::from(cell.c),
+            wide: false,
             key,
         });
     }
@@ -822,6 +853,12 @@ fn draw_run(
         let layout: IDWriteTextLayout =
             unsafe { font.factory.CreateTextLayout(&text, &font.text_format, w, h) }
                 .map_err(to_io)?;
+        // A wide-glyph run spans 2 cells but its CJK glyph advances ~1.8 cells;
+        // centering distributes that slack evenly so consecutive wide chars
+        // keep even inter-glyph gaps instead of hugging the box's left edge.
+        if run.wide {
+            unsafe { layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER) }.map_err(to_io)?;
+        }
         let brush: ID2D1SolidColorBrush = unsafe { rt.CreateSolidColorBrush(&color_f(fg, 1.0), None) }
             .map_err(to_io)?;
         unsafe {
@@ -1162,25 +1199,24 @@ mod tests {
     }
 
     #[test]
-    fn wide_char_spacer_folds_into_run_span() {
+    fn wide_char_gets_own_anchored_run() {
         // "a公b" occupies 4 columns: the CJK glyph spans cols 1-2 (col 2 is the
-        // WIDE_CHAR_SPACER). The spacer must be folded into the run's span so
-        // the run stays contiguous across the wide glyph (before the fix the
-        // run split at every wide glyph and its draw width was 1 cell too
-        // small, letting DirectWrite wrap the glyph's tail onto the next line).
+        // WIDE_CHAR_SPACER). The wide glyph must be split into its OWN 2-cell
+        // run anchored at its grid column (start_col 1), so its ~1.8-cell ink
+        // advance stays inside its box and cannot push later glyphs left of the
+        // grid — which made the grid-positioned cursor drift right of the text,
+        // accumulating with each CJK char (#52).
         let mut pane = TerminalPane::new(10, 3, 100);
         pane.feed("a公b".as_bytes());
         let RenderableContent { display_iter, .. } = pane.content();
         let lines = collect_all_runs(display_iter, 3, 0, None);
         let runs = &lines[0];
-        // One contiguous run covers the whole row; the wide glyph must NOT
-        // split it into two runs.
-        assert_eq!(runs.len(), 1, "wide glyph must not split the run");
-        assert_eq!(runs[0].start_col, 0);
-        // 10 columns: 'a' + '公' (2 cols incl. spacer) + 'b' + 6 trailing
-        // default-colored empty cells.
-        assert_eq!(runs[0].cols, 10);
-        assert!(runs[0].text.starts_with("a公b"), "text was {:?}", runs[0].text);
+        // 'a' | '公'(cols 1-2) | 'b' + 6 trailing empty cells (same key, merged).
+        assert_eq!(runs.len(), 3, "wide glyph must split into its own run");
+        assert_eq!((runs[0].start_col, runs[0].cols, runs[0].text.as_str()), (0, 1, "a"));
+        assert_eq!((runs[1].start_col, runs[1].cols, runs[1].text.as_str()), (1, 2, "公"));
+        assert!(runs[1].wide, "the 2-cell run must be flagged wide");
+        assert_eq!((runs[2].start_col, runs[2].cols, runs[2].text.as_str()), (3, 7, "b      "));
     }
 
     #[test]
@@ -1243,15 +1279,16 @@ mod tests {
     }
 
     #[test]
-    fn collect_all_runs_without_selection_keeps_previous_behavior() {
-        // A `None` selection override must not change run aggregation at all:
-        // the "a公b" wide-glyph row still folds into a single contiguous run.
+    fn no_selection_still_anchors_wide_glyph() {
+        // A `None` selection override must not change run aggregation: the
+        // "a公b" row still splits the wide glyph into its own anchored run.
         let mut pane = TerminalPane::new(10, 3, 100);
         pane.feed("a公b".as_bytes());
         let RenderableContent { display_iter, .. } = pane.content();
         let lines = collect_all_runs(display_iter, 3, 0, None);
         let runs = &lines[0];
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].cols, 10);
+        assert_eq!(runs.len(), 3);
+        let wide = runs.iter().find(|r| r.wide).expect("a wide run exists");
+        assert_eq!((wide.start_col, wide.cols, wide.text.as_str()), (1, 2, "公"));
     }
 }
