@@ -574,9 +574,12 @@ impl Renderer {
             draw_text(rt, ft, &text, value_x, text_y, value_w, ui.line_h, label_color)?;
         }
 
-        // Footer: error line + Save / Cancel buttons.
+        // Footer: error line + Save / Cancel buttons. A focused File row shows a
+        // one-line hint so the Delete-to-clear gesture is discoverable (#70).
         if let Some(err) = panel.error() {
             draw_text(rt, ft, err, ui.pad, ui.text_y(client_h - ui.footer_h, ui.footer_h), client_w * 0.6, ui.line_h, Rgb::new(0xff, 0x55, 0x55))?;
+        } else if panel.focused_is_file() {
+            draw_text(rt, ft, "Delete 清除当前项", ui.pad, ui.text_y(client_h - ui.footer_h, ui.footer_h), client_w * 0.5, ui.line_h, theme.tab_bar.inactive_fg)?;
         }
         let (cancel_rect, save_rect) = crate::settings::footer_rects(client_w, client_h, &ui);
         for (label, rect) in [("取消", cancel_rect), ("保存", save_rect)] {

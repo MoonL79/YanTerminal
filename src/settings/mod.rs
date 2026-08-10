@@ -7,7 +7,7 @@
 //! with `Renderer::draw_settings`. All geometry helpers in this module are pure
 //! so both the renderer and the wndproc hit-test against the same math.
 
-use crate::config::model::{Config, Dock, FocusScope, Fit, Rgb};
+use crate::config::model::{Config, Dock, FocusScope, Fit, Rgb, Shell};
 use crate::input::keymap::{ACTION_NAMES, DEFAULT_COMBOS, Combo};
 
 /// Header strip height (category tabs + title).
@@ -371,6 +371,14 @@ impl SettingsPanel {
                 }
                 self.activate_focused()
             }
+            0x2E => {
+                // Delete clears a File row back to its empty value — the only
+                // way to unset a picked file (remove the background image, reset
+                // the shell command). Rows with a safe default fall back to it.
+                if self.focused_is_file() {
+                    self.clear_field(self.focus);
+                }
+            }
             _ => {}
         }
         PanelKeyResult::Consumed
@@ -436,8 +444,8 @@ impl SettingsPanel {
         self.set_category(CATEGORIES[idx].1);
     }
 
-    /// Whether the focused row is a `File` row (Enter opens a file browser).
-    fn focused_is_file(&self) -> bool {
+    /// Whether the focused row is a `File` row (Enter picks, Delete clears).
+    pub fn focused_is_file(&self) -> bool {
         self.fields().get(self.focus).is_some_and(|f| matches!(f.kind, ValueKind::File))
     }
 
@@ -530,7 +538,11 @@ impl SettingsPanel {
             return Ok(());
         }
         match (self.category, field.key.as_str(), value) {
-            (Category::General, "shell.command", FieldValue::Text(s)) => self.config.shell.command = s,
+            (Category::General, "shell.command", FieldValue::Text(s)) => {
+                // An empty command is a footgun (the tab would fail to spawn);
+                // clear_field on this row resets to the built-in default.
+                self.config.shell.command = if s.trim().is_empty() { Shell::default().command } else { s };
+            }
             (Category::General, "shell.args", FieldValue::Text(s)) => self.config.shell.args = s.split_whitespace().map(str::to_string).collect(),
             (Category::General, "starting_directory", FieldValue::Text(s)) => {
                 self.config.shell.starting_directory = if s.trim().is_empty() { None } else { Some(s) };
@@ -574,6 +586,13 @@ impl SettingsPanel {
     /// non-text row) are swallowed; the row kind decides the dialog anyway.
     pub fn set_field_text(&mut self, row: usize, text: String) {
         let _ = self.apply_value(row, FieldValue::Text(text));
+    }
+
+    /// Clear a `File` row back to its empty value — the way to unset a picked
+    /// file (remove the background image, reset the shell command). Rows with a
+    /// safe default fall back to it; optional values become `None`.
+    pub fn clear_field(&mut self, row: usize) {
+        let _ = self.apply_value(row, FieldValue::Text(String::new()));
     }
 
     /// Color rows map by label prefix to `theme` slots.
@@ -916,6 +935,40 @@ mod tests {
         p.set_focus(0); // shell.command
         p.set_field_text(0, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".into());
         assert_eq!(p.config().shell.command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    }
+
+    #[test]
+    fn delete_key_clears_background_image() {
+        // The one File row that must be clearable: background.image.
+        let cfg = load_from_str("[background]\nimage = 'C:\\x\\y.jpg'\n");
+        let mut p = open_panel(&cfg);
+        p.set_category(Category::Appearance);
+        p.set_focus(7); // Appearance row 7 == background.image
+        assert_eq!(p.config().background.image.as_deref(), Some("C:\\x\\y.jpg"));
+        p.handle_key(0x2E, false, false, false);
+        assert_eq!(p.config().background.image, None);
+        assert!(p.editing().is_none());
+    }
+
+    #[test]
+    fn delete_key_resets_shell_command_to_default() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::General);
+        p.set_focus(0); // shell.command
+        p.handle_key(0x2E, false, false, false);
+        assert_eq!(p.config().shell.command, "cmd");
+    }
+
+    #[test]
+    fn delete_key_is_noop_on_non_file_rows() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::Appearance);
+        p.set_focus(0); // font.family (a Text row)
+        let before = p.config().font.family.clone();
+        p.handle_key(0x2E, false, false, false);
+        assert_eq!(p.config().font.family, before);
+        // And it must not start a text edit.
+        assert!(p.editing().is_none());
     }
 
     #[test]
