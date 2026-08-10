@@ -221,6 +221,18 @@ pub unsafe extern "system" fn wndproc(
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
                     let caps = GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0;
+                    // cmd has no Ctrl+D EOF (its EOF is Ctrl+Z), so it echoes
+                    // the 0x04 byte as ^D — useless on an empty prompt. There
+                    // the terminal owns the key and closes the active tab, the
+                    // same "Ctrl+D exits the empty shell" gesture Unix shells
+                    // get from the 0x04 passthrough below. Other shells keep
+                    // the passthrough unchanged.
+                    if ctrl && !shift && !alt && vk == 0x44 && is_cmd_shell(&app) {
+                        if current_prompt_line_is_empty(&app) {
+                            dispatch_app_action(hwnd, app, AppAction::CloseTab);
+                            return LRESULT(0);
+                        }
+                    }
                     match map_key_with(vk, ctrl, shift, alt, true, &app.keymap, caps) {
                         KeyAction::PassThrough(bytes) => {
                             if let Some(tab) = app.manager.active_mut() {
@@ -762,4 +774,33 @@ fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
         }
         AppAction::None => {}
     }
+}
+
+/// Whether the configured shell is cmd.exe, which has no Ctrl+D EOF (it
+/// echoes the 0x04 byte as ^D instead). True for both `cmd` and `cmd.exe`
+/// in any case / path form.
+fn is_cmd_shell(app: &App) -> bool {
+    app.config
+        .shell
+        .command
+        .rsplit(['/', '\\'])
+        .next()
+        .map(|s| s.to_ascii_lowercase())
+        .map(|s| s == "cmd" || s == "cmd.exe")
+        .unwrap_or(false)
+}
+
+/// Whether the active pane's current line has no content before the cursor —
+/// the "empty prompt" case where Ctrl+D conventionally means EOF / exit.
+/// Returns `false` when there is no active pane or the cursor is scrolled
+/// out of the visible viewport.
+fn current_prompt_line_is_empty(app: &App) -> bool {
+    let Some(pane) = app.manager.active_pane() else { return false };
+    let content = pane.content();
+    let line = content.cursor.point.line;
+    let cursor_col = content.cursor.point.column;
+    content
+        .display_iter
+        .filter(|i| i.point.line == line && i.point.column < cursor_col)
+        .all(|i| i.cell.c == ' ')
 }
