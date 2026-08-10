@@ -7,6 +7,7 @@
 
 pub mod clipboard;
 pub mod drop_down;
+pub mod file_dialog;
 pub mod focus;
 pub mod hotkey;
 pub mod ime;
@@ -92,6 +93,10 @@ pub struct App {
     /// Win32 IME composition state (see [`ime`]). `None` before the first
     /// composition; the wndproc tracks it across WM_IME_* messages.
     ime: ime::Ime,
+    /// True while a native file dialog is open (`App::pick_setting_file`). The
+    /// dialog is modal and pumps messages, so the focus-lost auto-hide must not
+    /// collapse the terminal behind it (the dialog owns foreground focus).
+    file_dialog_open: bool,
 }
 
 impl App {
@@ -142,7 +147,7 @@ impl App {
         // the same rule WM_HOTKEY uses: the mouse's screen when
         // follow_mouse_screen, else the configured default_screen. All of
         // these Win32 calls work before any window exists.
-        let dropdown = DropDown::new(config.tab_dock);
+        let mut dropdown = DropDown::new(config.window_dock);
         let start_id = if config.display.follow_mouse_screen {
             hotkey::mouse_monitor_id()
         } else {
@@ -187,6 +192,12 @@ impl App {
         let manager = TabManager::new(config, hwnd, pty_tx)?;
 
         let base_height_ratio = dropdown.height_ratio;
+        // `full_height` starts the window at the whole docked work-area
+        // dimension instead of the 45% default. `base_height_ratio` keeps the
+        // 45% so Ctrl+Shift+F can toggle back to it later.
+        if config.full_height {
+            dropdown.height_ratio = 1.0;
+        }
         let mut app = App {
             hwnd,
             running: true,
@@ -205,6 +216,7 @@ impl App {
             settings_combo: settings_combo_from(config),
             settings: SettingsPanel::new(),
             ime: ime::Ime::new(),
+            file_dialog_open: false,
         };
 
         // The synchronous WM_SIZE sent during CreateWindowExW arrives before
@@ -469,6 +481,70 @@ impl App {
         }
     }
 
+    /// Persist the live [`App::config`] to `config.toml` — the path for
+    /// changes made OUTSIDE the settings panel (e.g. the Ctrl+Shift+F
+    /// full-height toggle). A write failure is logged; the change stays in
+    /// memory either way.
+    pub(crate) fn persist_config(&mut self) {
+        let path = match crate::config::config_path() {
+            Some(p) => p,
+            None => {
+                log::error!("persist_config: no %APPDATA%");
+                return;
+            }
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let text = crate::config::to_toml_string(&self.config);
+        if let Err(e) = std::fs::write(&path, text) {
+            log::error!("persist config: write config.toml failed: {e}");
+        } else {
+            log::info!("config persisted to {}", path.display());
+        }
+    }
+
+    /// Open the native file browser for a settings file field and write the
+    /// chosen path back into the working config (#58). `shell.command` filters
+    /// to executables; `background.image` to images; any other row is a no-op.
+    ///
+    /// The dialog is modal (it pumps messages internally), so the
+    /// `file_dialog_open` guard keeps the focus-lost auto-hide from collapsing
+    /// the terminal behind it.
+    pub(crate) fn pick_setting_file(&mut self, row: usize) {
+        let kind = match self.settings.fields().get(row).map(|f| f.key.as_str()) {
+            Some("background.image") => file_dialog::FileKind::Image,
+            Some(_) => file_dialog::FileKind::Executable,
+            None => return,
+        };
+        self.file_dialog_open = true;
+        let picked = file_dialog::pick_file(self.hwnd, kind);
+        self.file_dialog_open = false;
+        if let Some(path) = picked {
+            self.settings.set_field_text(row, path);
+        }
+    }
+
+    /// The settings panel geometry for the current font — the panel scales
+    /// with `font.size` so text never overflows its rows (#59).
+    fn settings_ui(&self) -> crate::settings::SettingsUi {
+        let line_h = self
+            .renderer
+            .as_ref()
+            .map(|r| r.metrics().cell_height)
+            .unwrap_or(24.0);
+        crate::settings::SettingsUi::from_line_h(line_h)
+    }
+
+    /// How many field rows fit between the panel's header and footer at the
+    /// current client height (drives scroll/viewport, shared by the wndproc's
+    /// open paths and WM_SIZE).
+    fn settings_viewport_rows(&self) -> usize {
+        let ui = self.settings_ui();
+        ((self.client_height as f32 - ui.header_h - ui.footer_h) / ui.row_h)
+            .max(1.0) as usize
+    }
+
     /// Register the settings shortcut (default Ctrl+,) as a hotkey while this
     /// window has keyboard focus, unregistering it otherwise.
     ///
@@ -510,7 +586,8 @@ impl App {
     /// Apply `cfg` as the live configuration: font (rebuild), theme,
     /// background (rebuild the layer), keymap + global hotkey (re-register),
     /// and relayout (tab_max_width may have changed). Restart-only fields
-    /// (shell.*, tab_dock, scrollback) are written to disk but NOT applied here.
+    /// (shell.*, window_dock, scrollback) are written to disk but NOT applied
+    /// here — except `tab_dock`, which is geometry-only and applies live.
     fn apply_config(&mut self, cfg: &Config) {
         self.config = cfg.clone();
         if let Some(f) = FontEngine::new(&cfg.font).ok() {
@@ -533,7 +610,20 @@ impl App {
         // The settings shortcut may have been rebound; re-sync (re-registers if
         // focused, unregisters if not).
         self.settings_combo = settings_combo_from(cfg);
-        self.sync_settings_hotkey();
+        // The tab bar dock applies live (geometry-only): updating the matrix
+        // dock before relayout recomputes `fixed` and re-splits the client
+        // area into tab bar + terminal without touching the shell.
+        self.manager.matrix.dock = cfg.tab_dock;
+        // Full-height / normal height apply live too. The window animates to
+        // the new size on the next WM_TIMER tick (the slide timer always runs),
+        // so no anim_start reset is needed. `window_dock` (the drop-down's
+        // screen edge) stays restart-only: reshaping which edge the window
+        // slides from mid-run is riskier than a height change.
+        self.dropdown.height_ratio = if cfg.full_height {
+            1.0
+        } else {
+            self.base_height_ratio
+        };
         self.relayout();
     }
 }

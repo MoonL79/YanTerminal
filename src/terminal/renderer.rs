@@ -475,13 +475,14 @@ impl Renderer {
         if !self.frame_begun {
             return Ok(());
         }
-        use crate::settings::{
-            header_tab_rects, row_rect, value_display, CATEGORIES, SETTINGS_FOOTER_H,
-            SETTINGS_HEADER_H, SETTINGS_PAD, SETTINGS_ROW_H,
-        };
+        use crate::settings::{header_tab_rects, row_rect, value_display, SettingsUi, CATEGORIES};
         let theme = &self.theme;
         let ft = &self.font;
         let rt = &self.render_target;
+        // Panel geometry scales with the terminal font so the text always fits
+        // its rows (#59). This is the SAME ui the wndproc uses for hit-testing
+        // and viewport sizing, so paint and clicks stay consistent.
+        let ui = SettingsUi::from_line_h(ft.metrics.cell_height);
 
         // Panel body: a darker shade of the theme background.
         let body_brush: ID2D1SolidColorBrush =
@@ -498,15 +499,15 @@ impl Renderer {
             left: 0.0,
             top: 0.0,
             right: client_w,
-            bottom: SETTINGS_HEADER_H,
+            bottom: ui.header_h,
         };
         unsafe { rt.FillRectangle(&head, &head_brush) };
 
         // Title.
-        draw_text(rt, ft, "设置", SETTINGS_PAD, 4.0, 64.0, SETTINGS_HEADER_H - 8.0, theme.tab_bar.active_fg)?;
+        draw_text(rt, ft, "设置", ui.pad, ui.text_y(0.0, ui.header_h), 64.0, ui.line_h, theme.tab_bar.active_fg)?;
 
         // Category tabs.
-        let tabs = header_tab_rects(client_w);
+        let tabs = header_tab_rects(client_w, &ui);
         for (i, (label, cat)) in CATEGORIES.iter().enumerate() {
             let (tx, ty, tw, th) = tabs[i];
             let active = *cat == panel.category();
@@ -516,7 +517,7 @@ impl Renderer {
                 unsafe { rt.CreateSolidColorBrush(&color_f(fill, 1.0), None) }.map_err(to_io)?;
             let r = D2D_RECT_F { left: tx, top: ty, right: tx + tw, bottom: ty + th };
             unsafe { rt.FillRectangle(&r, &tab_brush) };
-            draw_text(rt, ft, label, tx + SETTINGS_PAD, ty + 4.0, tw - 2.0 * SETTINGS_PAD, th - 8.0, text)?;
+            draw_text(rt, ft, label, tx + ui.pad, ui.text_y(ty, th), tw - 2.0 * ui.pad, ui.line_h, text)?;
         }
 
         // Rows.
@@ -524,9 +525,9 @@ impl Renderer {
         let scroll = panel.scroll();
         let editing = panel.editing();
         let capture = panel.capture();
-        let visible = ((client_h - SETTINGS_HEADER_H - SETTINGS_FOOTER_H) / SETTINGS_ROW_H) as usize;
+        let visible = ((client_h - ui.header_h - ui.footer_h) / ui.row_h) as usize;
         for (i, field) in fields.iter().enumerate().skip(scroll).take(visible.max(1)) {
-            let (rx, ry, rw, rh) = row_rect(i, scroll, client_w);
+            let (rx, ry, rw, rh) = row_rect(i, scroll, client_w, &ui);
             let focused = i == panel.focus();
             if focused {
                 let sel_brush: ID2D1SolidColorBrush =
@@ -536,16 +537,17 @@ impl Renderer {
                 unsafe { rt.FillRectangle(&r, &sel_brush) };
             }
             let label_color = if focused { theme.selection_fg } else { theme.foreground };
-            draw_text(rt, ft, &field.label, rx + SETTINGS_PAD, ry + 4.0, rw * 0.5, rh - 8.0, label_color)?;
+            let text_y = ui.text_y(ry, rh);
+            draw_text(rt, ft, &field.label, rx + ui.pad, text_y, rw * 0.5, ui.line_h, label_color)?;
 
             // Right side: the current value, the edit buffer, or the capture prompt.
             let value_x = rx + rw * 0.5;
-            let value_w = rw * 0.5 - SETTINGS_PAD;
+            let value_w = rw * 0.5 - ui.pad;
             if capture == Some(i) {
-                draw_text(rt, ft, "按下组合键…", value_x, ry + 4.0, value_w, rh - 8.0, theme.tab_bar.active_fg)?;
+                draw_text(rt, ft, "按下组合键…", value_x, text_y, value_w, ui.line_h, theme.tab_bar.active_fg)?;
             } else if let Some((er, buf)) = editing {
                 if er == i {
-                    draw_text(rt, ft, &format!("{buf}▏"), value_x, ry + 4.0, value_w, rh - 8.0, theme.selection_fg)?;
+                    draw_text(rt, ft, &format!("{buf}▏"), value_x, text_y, value_w, ui.line_h, theme.selection_fg)?;
                     continue;
                 }
             }
@@ -553,14 +555,14 @@ impl Renderer {
             if field.restart {
                 text.push_str(" (重启后生效)");
             }
-            draw_text(rt, ft, &text, value_x, ry + 4.0, value_w, rh - 8.0, label_color)?;
+            draw_text(rt, ft, &text, value_x, text_y, value_w, ui.line_h, label_color)?;
         }
 
         // Footer: error line + Save / Cancel buttons.
         if let Some(err) = panel.error() {
-            draw_text(rt, ft, err, SETTINGS_PAD, client_h - SETTINGS_FOOTER_H + 4.0, client_w * 0.6, SETTINGS_FOOTER_H - 8.0, Rgb::new(0xff, 0x55, 0x55))?;
+            draw_text(rt, ft, err, ui.pad, ui.text_y(client_h - ui.footer_h, ui.footer_h), client_w * 0.6, ui.line_h, Rgb::new(0xff, 0x55, 0x55))?;
         }
-        let (cancel_rect, save_rect) = crate::settings::footer_rects(client_w, client_h);
+        let (cancel_rect, save_rect) = crate::settings::footer_rects(client_w, client_h, &ui);
         for (label, rect) in [("取消", cancel_rect), ("保存", save_rect)] {
             let fill = if label == "保存" { theme.tab_bar.active_bg } else { theme.tab_bar.inactive_fg };
             let (bx, by, bw, bh) = rect;
@@ -568,7 +570,7 @@ impl Renderer {
                 unsafe { rt.CreateSolidColorBrush(&color_f(fill, 1.0), None) }.map_err(to_io)?;
             let r = D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
             unsafe { rt.FillRectangle(&r, &btn_brush) };
-            draw_text(rt, ft, label, bx + SETTINGS_PAD, by + 4.0, bw - 2.0 * SETTINGS_PAD, bh - 8.0, theme.foreground)?;
+            draw_text(rt, ft, label, bx + ui.pad, ui.text_y(by, bh), bw - 2.0 * ui.pad, ui.line_h, theme.foreground)?;
         }
 
         Ok(())

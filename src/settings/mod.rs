@@ -21,6 +21,52 @@ pub const SETTINGS_PAD: f32 = 8.0;
 /// Save / Cancel button width.
 pub const SETTINGS_BUTTON_W: f32 = 96.0;
 
+/// Panel geometry derived from the terminal font's line height, so the panel
+/// scales with the user's `font.size` instead of overflowing its fixed rows
+/// (#59).
+///
+/// The legacy constants above are tuned for a 24-DIP line height. Every
+/// dimension grows when the actual line height exceeds that — never shrinks
+/// below the tuned value — so the default 12pt font renders exactly as before
+/// and only larger fonts expand the rows/header/footer to fit.
+#[derive(Debug, Clone, Copy)]
+pub struct SettingsUi {
+    pub header_h: f32,
+    pub footer_h: f32,
+    pub row_h: f32,
+    pub pad: f32,
+    pub button_w: f32,
+    /// The text line height this UI was derived from (vertical centering).
+    pub line_h: f32,
+}
+
+impl SettingsUi {
+    /// Derive the panel geometry from the font's line height.
+    ///
+    /// The constants are the geometry at line height 24 (the reference); every
+    /// dimension scales linearly with the ratio `line_h / 24`, floored at 1.0
+    /// so a smaller font (e.g. the default 12pt) keeps the tuned look instead
+    /// of shrinking the rows.
+    pub fn from_line_h(line_h: f32) -> SettingsUi {
+        let line_h = line_h.max(6.0);
+        let k = (line_h / 24.0).max(1.0);
+        SettingsUi {
+            header_h: SETTINGS_HEADER_H * k,
+            footer_h: SETTINGS_FOOTER_H * k,
+            row_h: SETTINGS_ROW_H * k,
+            pad: SETTINGS_PAD * k,
+            button_w: SETTINGS_BUTTON_W,
+            line_h,
+        }
+    }
+
+    /// The y-offset that centers a line of height [`SettingsUi::line_h`]
+    /// vertically within a rect of height `rh`.
+    pub fn text_y(&self, top: f32, rh: f32) -> f32 {
+        top + (rh - self.line_h) / 2.0
+    }
+}
+
 /// The four settings categories, in tab order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Category {
@@ -61,6 +107,9 @@ pub enum ValueKind {
     Enum(Vec<String>),
     Color,
     Key,
+    /// A filesystem path picked through a native file dialog: Enter opens the
+    /// browser instead of a text edit (#58).
+    File,
 }
 
 /// One row of the current category, reconstructed from the working config.
@@ -88,6 +137,8 @@ pub enum PanelKeyResult {
     Close,
     /// Ctrl+S — the App saves the working config.
     Save,
+    /// Enter on a `File` row — the App opens the native file browser for `row`.
+    PickFile(usize),
 }
 
 /// What a click hit.
@@ -222,10 +273,11 @@ impl SettingsPanel {
         match self.category {
             Category::General => {
                 let c = &self.config;
-                v.push(field("shell.command", "Shell 命令", FieldValue::Text(c.shell.command.clone()), ValueKind::Text, true, None));
+                v.push(field("shell.command", "Shell 命令", FieldValue::Text(c.shell.command.clone()), ValueKind::File, true, None));
                 v.push(field("shell.args", "Shell 参数", FieldValue::Text(c.shell.args.join(" ")), ValueKind::Text, true, None));
                 v.push(field("starting_directory", "启动目录", FieldValue::Text(c.shell.starting_directory.clone().unwrap_or_default()), ValueKind::Text, true, None));
-                v.push(field("tab_dock", "标签页停靠位置", FieldValue::Enum(dock_index(c.tab_dock)), ValueKind::Enum(vec!["顶部".into(), "底部".into(), "左侧".into(), "右侧".into()]), true, None));
+                v.push(field("tab_dock", "标签页停靠位置", FieldValue::Enum(dock_index(c.tab_dock)), ValueKind::Enum(vec!["顶部".into(), "底部".into(), "左侧".into(), "右侧".into()]), false, None));
+                v.push(field("window_dock", "终端隐藏方向", FieldValue::Enum(dock_index(c.window_dock)), ValueKind::Enum(vec!["向上收起".into(), "向下收起".into(), "向左收起".into(), "向右收起".into()]), true, None));
                 v.push(field("tab_max_width", "标签页最大宽度", FieldValue::Num(c.tab_max_width), ValueKind::Num(60.0, 1000.0), false, None));
                 v.push(field("scrollback", "回滚缓冲行数", FieldValue::Num(c.scrollback as f32), ValueKind::Num(0.0, 1_000_000.0), true, None));
             }
@@ -236,7 +288,7 @@ impl SettingsPanel {
                 v.push(field("font.weight", "字重", FieldValue::Num(c.font.weight as f32), ValueKind::Num(100.0, 900.0), false, None));
                 v.push(field("theme.name", "配色主题", FieldValue::Text(c.theme_name.clone()), ValueKind::Text, false, None));
                 v.push(field("background.opacity", "背景不透明度", FieldValue::Num(c.background.opacity as f32), ValueKind::Num(0.0, 100.0), false, None));
-                v.push(field("background.image", "背景图片", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::Text, false, None));
+                v.push(field("background.image", "背景图片", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::File, false, None));
                 v.push(field("image_fit", "图片适配方式", FieldValue::Enum(fit_index(c.background.image_fit)), ValueKind::Enum(vec!["铺满".into(), "拉伸".into(), "平铺".into()]), false, None));
                 v.push(color_field("background", "背景色", c.theme.background));
                 v.push(color_field("foreground", "前景色", c.theme.foreground));
@@ -260,6 +312,7 @@ impl SettingsPanel {
                 v.push(field("focus_lost_scope", "失焦隐藏范围", FieldValue::Enum(scope_index(c.behavior.focus_lost_scope)), ValueKind::Enum(vec!["当前显示器".into(), "全局".into()]), false, None));
                 v.push(field("follow_mouse_screen", "跟随鼠标所在显示器", FieldValue::Bool(c.display.follow_mouse_screen), ValueKind::Bool, false, None));
                 v.push(field("default_screen", "默认显示器编号", FieldValue::Num(c.display.default_screen as f32), ValueKind::Num(0.0, 15.0), false, None));
+                v.push(field("full_height", "占据整个屏幕", FieldValue::Bool(c.full_height), ValueKind::Bool, false, None));
             }
             Category::Keybindings => {
                 for &(name, _) in ACTION_NAMES {
@@ -306,7 +359,14 @@ impl SettingsPanel {
             0x28 => self.move_focus(1),
             0x25 => self.cycle_category(-1),
             0x27 => self.cycle_category(1),
-            0x0D => self.activate_focused(),
+            0x0D => {
+                // File rows don't take a text edit — Enter hands the row to the
+                // App, which opens the native file browser (#58).
+                if self.focused_is_file() {
+                    return PanelKeyResult::PickFile(self.focus);
+                }
+                self.activate_focused()
+            }
             _ => {}
         }
         PanelKeyResult::Consumed
@@ -314,15 +374,15 @@ impl SettingsPanel {
 
     /// A click: category tab → switch; footer button → report it; a row → focus
     /// and apply its Enter behavior.
-    pub fn handle_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> PanelClick {
-        if let Some(cat) = hit_category(x, w) {
+    pub fn handle_click(&mut self, x: f32, y: f32, w: f32, h: f32, ui: &SettingsUi) -> PanelClick {
+        if let Some(cat) = hit_category(x, w, ui) {
             self.set_category(cat);
             return PanelClick::None;
         }
-        if let Some(btn) = hit_button(x, y, w, h) {
+        if let Some(btn) = hit_button(x, y, w, h, ui) {
             return PanelClick::Button(btn);
         }
-        if let Some(row) = hit_row(y, self.scroll, h) {
+        if let Some(row) = hit_row(y, self.scroll, h, ui) {
             self.set_focus(row);
             self.activate_focused();
             return PanelClick::Row;
@@ -372,6 +432,11 @@ impl SettingsPanel {
         self.set_category(CATEGORIES[idx].1);
     }
 
+    /// Whether the focused row is a `File` row (Enter opens a file browser).
+    fn focused_is_file(&self) -> bool {
+        self.fields().get(self.focus).is_some_and(|f| matches!(f.kind, ValueKind::File))
+    }
+
     fn activate_focused(&mut self) {
         let row = self.focus;
         let field = match self.fields().into_iter().nth(row) {
@@ -390,6 +455,11 @@ impl SettingsPanel {
             }
             ValueKind::Key => {
                 self.capture = Some(row);
+            }
+            ValueKind::File => {
+                // Unreachable: `handle_key` short-circuits File rows to
+                // `PanelKeyResult::PickFile` before activation. Kept so the
+                // match is exhaustive.
             }
             ValueKind::Text | ValueKind::Num(..) | ValueKind::Color => {
                 self.editing = Some((row, edit_initial(&field.value)));
@@ -464,6 +534,9 @@ impl SettingsPanel {
             (Category::General, "tab_dock", FieldValue::Enum(i)) => {
                 self.config.tab_dock = match i { 1 => Dock::Bottom, 2 => Dock::Left, 3 => Dock::Right, _ => Dock::Top };
             }
+            (Category::General, "window_dock", FieldValue::Enum(i)) => {
+                self.config.window_dock = match i { 1 => Dock::Bottom, 2 => Dock::Left, 3 => Dock::Right, _ => Dock::Top };
+            }
             (Category::General, "tab_max_width", FieldValue::Num(n)) => self.config.tab_max_width = n,
             (Category::General, "scrollback", FieldValue::Num(n)) => self.config.scrollback = n as usize,
             (Category::Appearance, "font.family", FieldValue::Text(s)) => self.config.font.family = s,
@@ -484,9 +557,17 @@ impl SettingsPanel {
             }
             (Category::Behavior, "follow_mouse_screen", FieldValue::Bool(b)) => self.config.display.follow_mouse_screen = b,
             (Category::Behavior, "default_screen", FieldValue::Num(n)) => self.config.display.default_screen = n as u8,
+            (Category::Behavior, "full_height", FieldValue::Bool(b)) => self.config.full_height = b,
             (_, label, _) => return Err(format!("字段 {label:?} 的值无法应用")),
         }
         Ok(())
+    }
+
+    /// Write a plain text value into the working config for `row` — used by
+    /// the App after a native file dialog returns a path (#58). Errors (a
+    /// non-text row) are swallowed; the row kind decides the dialog anyway.
+    pub fn set_field_text(&mut self, row: usize, text: String) {
+        let _ = self.apply_value(row, FieldValue::Text(text));
     }
 
     /// Color rows map by label prefix to `theme` slots.
@@ -621,7 +702,10 @@ fn parse_value(kind: &ValueKind, s: &str) -> Result<FieldValue, String> {
         ValueKind::Color => Rgb::parse_hex(s.trim())
             .map(FieldValue::Color)
             .ok_or_else(|| format!("无效颜色: {s:?}(需要 #rrggbb)")),
-        ValueKind::Bool | ValueKind::Enum(_) | ValueKind::Key => Err("此字段不能文本编辑".into()),
+        // File rows are edited through the native dialog, never text input.
+        ValueKind::Bool | ValueKind::Enum(_) | ValueKind::Key | ValueKind::File => {
+            Err("此字段不能文本编辑".into())
+        }
     }
 }
 
@@ -639,52 +723,52 @@ pub fn value_display(value: &FieldValue, kind: &ValueKind) -> String {
 }
 
 /// The four category-tab rects across the header (title zone on the left).
-pub fn header_tab_rects(w: f32) -> [(f32, f32, f32, f32); 4] {
+pub fn header_tab_rects(w: f32, ui: &SettingsUi) -> [(f32, f32, f32, f32); 4] {
     let title_w = 72.0;
-    let avail = (w - title_w - SETTINGS_PAD).max(0.0);
+    let avail = (w - title_w - ui.pad).max(0.0);
     let tw = avail / 4.0;
     let mut out = [(0f32, 0f32, 0f32, 0f32); 4];
     for (i, r) in out.iter_mut().enumerate() {
-        *r = (title_w + i as f32 * tw, 0.0, tw, SETTINGS_HEADER_H);
+        *r = (title_w + i as f32 * tw, 0.0, tw, ui.header_h);
     }
     out
 }
 
 /// The category tab under `x` (in the header), if any.
-pub fn hit_category(x: f32, w: f32) -> Option<Category> {
-    header_tab_rects(w)
+pub fn hit_category(x: f32, w: f32, ui: &SettingsUi) -> Option<Category> {
+    header_tab_rects(w, ui)
         .iter()
         .position(|r| x >= r.0 && x < r.0 + r.2)
         .map(|i| CATEGORIES[i].1)
 }
 
 /// The absolute client rect of field row `i` (accounting for scroll).
-pub fn row_rect(i: usize, scroll: usize, w: f32) -> (f32, f32, f32, f32) {
+pub fn row_rect(i: usize, scroll: usize, w: f32, ui: &SettingsUi) -> (f32, f32, f32, f32) {
     let visible = i.saturating_sub(scroll);
-    (0.0, SETTINGS_HEADER_H + visible as f32 * SETTINGS_ROW_H, w, SETTINGS_ROW_H)
+    (0.0, ui.header_h + visible as f32 * ui.row_h, w, ui.row_h)
 }
 
 /// The field row under `y` (within the body between header and footer), or `None`.
-pub fn hit_row(y: f32, scroll: usize, h: f32) -> Option<usize> {
-    let body_bottom = h - SETTINGS_FOOTER_H;
-    if y < SETTINGS_HEADER_H || y >= body_bottom {
+pub fn hit_row(y: f32, scroll: usize, h: f32, ui: &SettingsUi) -> Option<usize> {
+    let body_bottom = h - ui.footer_h;
+    if y < ui.header_h || y >= body_bottom {
         return None;
     }
-    Some(scroll + ((y - SETTINGS_HEADER_H) / SETTINGS_ROW_H) as usize)
+    Some(scroll + ((y - ui.header_h) / ui.row_h) as usize)
 }
 
 /// `(cancel_rect, save_rect)` in the footer.
-pub fn footer_rects(w: f32, h: f32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-    let by = h - SETTINGS_FOOTER_H;
-    let bh = SETTINGS_FOOTER_H - SETTINGS_PAD;
-    let cancel = (w - 2.0 * SETTINGS_BUTTON_W - SETTINGS_PAD, by, SETTINGS_BUTTON_W, bh);
-    let save = (w - SETTINGS_BUTTON_W - SETTINGS_PAD, by, SETTINGS_BUTTON_W, bh);
+pub fn footer_rects(w: f32, h: f32, ui: &SettingsUi) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let by = h - ui.footer_h;
+    let bh = ui.footer_h - ui.pad;
+    let cancel = (w - 2.0 * ui.button_w - ui.pad, by, ui.button_w, bh);
+    let save = (w - ui.button_w - ui.pad, by, ui.button_w, bh);
     (cancel, save)
 }
 
 /// The footer button under `(x, y)`, if any.
-pub fn hit_button(x: f32, y: f32, w: f32, h: f32) -> Option<PanelButton> {
-    let (cancel, save) = footer_rects(w, h);
+pub fn hit_button(x: f32, y: f32, w: f32, h: f32, ui: &SettingsUi) -> Option<PanelButton> {
+    let (cancel, save) = footer_rects(w, h, ui);
     let in_rect = |px: f32, py: f32, r: (f32, f32, f32, f32)| -> bool {
         px >= r.0 && px < r.0 + r.2 && py >= r.1 && py < r.1 + r.3
     };
@@ -736,17 +820,25 @@ mod tests {
         let keys: Vec<&str> = f.iter().map(|x| x.key.as_str()).collect();
         assert_eq!(keys, [
             "shell.command", "shell.args", "starting_directory", "tab_dock",
-            "tab_max_width", "scrollback",
+            "window_dock", "tab_max_width", "scrollback",
         ]);
         // The rows render Chinese display labels, not raw config keys.
         let labels: Vec<&str> = f.iter().map(|x| x.label.as_str()).collect();
-        assert_eq!(labels, ["Shell 命令", "Shell 参数", "启动目录", "标签页停靠位置", "标签页最大宽度", "回滚缓冲行数"]);
-        // restart markers: shell.*, tab_dock, scrollback are restart-only.
+        assert_eq!(labels, [
+            "Shell 命令", "Shell 参数", "启动目录", "标签页停靠位置",
+            "终端隐藏方向", "标签页最大宽度", "回滚缓冲行数",
+        ]);
+        // restart markers: shell.*, window_dock, scrollback are restart-only;
+        // tab_dock applies live now (geometry-only).
         assert_eq!(f[0].restart, true);  // shell.command
-        assert_eq!(f[3].restart, true);  // tab_dock
-        assert_eq!(f[4].restart, false); // tab_max_width
-        assert_eq!(f[5].restart, true);  // scrollback
+        assert_eq!(f[3].restart, false); // tab_dock (live)
+        assert_eq!(f[4].restart, true);  // window_dock (restart)
+        assert_eq!(f[5].restart, false); // tab_max_width
+        assert_eq!(f[6].restart, true);  // scrollback
         assert!(matches!(f[3].kind, ValueKind::Enum(_)));
+        assert!(matches!(f[4].kind, ValueKind::Enum(_)));
+        // shell.command is a File row: Enter opens a native file browser.
+        assert!(matches!(f[0].kind, ValueKind::File));
     }
 
     #[test]
@@ -782,6 +874,44 @@ mod tests {
     }
 
     #[test]
+    fn full_height_toggles() {
+        let mut p = open_panel(&default_config());
+        assert!(!p.config().full_height);
+        p.set_category(Category::Behavior);
+        // Behavior rows: auto_hide, focus_lost_scope, follow_mouse, default_screen, full_height.
+        p.set_focus(4);
+        p.handle_key(0x0D, false, false, false); // Enter toggles
+        assert!(p.config().full_height);
+        p.handle_key(0x0D, false, false, false);
+        assert!(!p.config().full_height);
+    }
+
+    #[test]
+    fn file_row_enter_requests_picker() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::General);
+        p.set_focus(0); // shell.command is a File row
+        // Enter reports PickFile instead of starting a text edit.
+        assert_eq!(p.handle_key(0x0D, false, false, false), PanelKeyResult::PickFile(0));
+        assert!(p.editing().is_none());
+        // background.image (Appearance) is also a File row (#58).
+        p.set_category(Category::Appearance);
+        assert!(matches!(p.fields()[5].kind, ValueKind::File));
+        p.set_focus(5); // Appearance row 5 == background.image
+        assert_eq!(p.handle_key(0x0D, false, false, false), PanelKeyResult::PickFile(5));
+        assert!(p.editing().is_none());
+    }
+
+    #[test]
+    fn set_field_text_writes_file_row() {
+        let mut p = open_panel(&default_config());
+        p.set_category(Category::General);
+        p.set_focus(0); // shell.command
+        p.set_field_text(0, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe".into());
+        assert_eq!(p.config().shell.command, "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    }
+
+    #[test]
     fn enum_field_cycles() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::General);
@@ -792,8 +922,14 @@ mod tests {
         assert_eq!(p.config().tab_dock, Dock::Bottom);
         p.handle_key(0x0D, false, false, false);
         assert_eq!(p.config().tab_dock, Dock::Left);
+        // window_dock cycles the same way (row 4).
+        p.set_focus(4);
+        p.handle_key(0x0D, false, false, false);
+        assert_eq!(p.config().window_dock, Dock::Bottom);
+        p.handle_key(0x0D, false, false, false);
+        assert_eq!(p.config().window_dock, Dock::Left);
         // Enter on a Num row starts editing instead.
-        p.set_focus(4); // tab_max_width
+        p.set_focus(5); // tab_max_width
         p.handle_key(0x0D, false, false, false);
         assert!(p.editing().is_some());
     }
@@ -802,13 +938,15 @@ mod tests {
     fn text_edit_appends_commits_validates() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::General);
-        p.set_focus(0); // shell.command
+        // shell.command is a File row (Enter opens a browser), so edit a plain
+        // Text row instead: starting_directory.
+        p.set_focus(2);
         p.handle_key(0x0D, false, false, false); // start editing
         for (vk, shift) in [('P' as u16, true), ('W' as u16, true), ('S' as u16, true), ('H' as u16, true)] {
             p.handle_key(vk, false, shift, false);
         }
         p.handle_key(0x0D, false, false, false); // commit
-        assert_eq!(p.config().shell.command, "PWSH");
+        assert_eq!(p.config().shell.starting_directory.as_deref(), Some("PWSH"));
         assert!(p.editing().is_none());
     }
 
@@ -816,7 +954,7 @@ mod tests {
     fn numeric_edit_clamps_to_range() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::General);
-        p.set_focus(4); // tab_max_width (60..1000)
+        p.set_focus(5); // tab_max_width (60..1000)
         p.handle_key(0x0D, false, false, false);
         for vk in ['9' as u16, '9' as u16, '9' as u16, '9' as u16] {
             p.handle_key(vk, false, false, false);
@@ -824,7 +962,7 @@ mod tests {
         p.handle_key(0x0D, false, false, false); // "9999" → clamps to 1000
         assert_eq!(p.config().tab_max_width, 1000.0);
         // Invalid text leaves the panel in edit mode with an error.
-        p.set_focus(4);
+        p.set_focus(5);
         p.handle_key(0x0D, false, false, false);
         p.handle_key('X' as u16, false, false, false);
         p.handle_key(0x0D, false, false, false);
@@ -836,7 +974,7 @@ mod tests {
     fn successful_commit_clears_stale_error() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::General);
-        p.set_focus(4); // tab_max_width (60..1000)
+        p.set_focus(5); // tab_max_width (60..1000)
         // Commit an invalid value → error recorded, edit stays open.
         p.handle_key(0x0D, false, false, false); // start editing
         p.handle_key('X' as u16, false, false, false);
@@ -926,12 +1064,18 @@ mod tests {
         // Wheel up scrolls back.
         p.handle_wheel(120);
         assert_eq!(p.scroll(), 0);
+        // The default-font ui reproduces the legacy constants exactly.
+        let ui = SettingsUi::from_line_h(24.0);
         // Click on the second category tab switches category.
-        assert_eq!(hit_category(80.0 + 1.0, 400.0), Some(Category::General)); // first tab spans ~[72,154)
-        assert!(hit_category(80.0 + 90.0, 400.0).is_some());
+        assert_eq!(hit_category(80.0 + 1.0, 400.0, &ui), Some(Category::General)); // first tab spans ~[72,154)
+        assert!(hit_category(80.0 + 90.0, 400.0, &ui).is_some());
         // Click in the body hits a row.
-        assert!(hit_row(SETTINGS_HEADER_H + 5.0, 0, 400.0).is_some());
+        assert!(hit_row(SETTINGS_HEADER_H + 5.0, 0, 400.0, &ui).is_some());
         // Click in the footer hits a button.
-        assert_eq!(hit_button(390.0, 390.0, 400.0, 400.0), Some(PanelButton::Save));
+        assert_eq!(hit_button(390.0, 390.0, 400.0, 400.0, &ui), Some(PanelButton::Save));
+        // A larger font scales every dimension up so rows/buttons stay hit-testable.
+        let big = SettingsUi::from_line_h(36.0);
+        assert!(big.row_h > 24.0 && big.header_h > 32.0 && big.footer_h > 36.0);
+        assert!(hit_row(big.header_h + big.row_h * 0.5, 0, big.header_h + big.row_h * 3.0 + big.footer_h, &big).is_some());
     }
 }

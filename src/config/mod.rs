@@ -81,6 +81,8 @@ struct ConfigFile {
     scrollback: usize,
     tab_dock: Dock,
     tab_max_width: f32,
+    window_dock: Dock,
+    full_height: bool,
     keybindings: BTreeMap<String, String>,
 }
 
@@ -96,6 +98,8 @@ impl Default for ConfigFile {
             scrollback: 10000,
             tab_dock: Dock::Top,
             tab_max_width: 180.0,
+            window_dock: Dock::Top,
+            full_height: false,
             keybindings: BTreeMap::new(),
         }
     }
@@ -183,6 +187,8 @@ fn assemble(
         scrollback: file.scrollback,
         tab_dock: file.tab_dock,
         tab_max_width: file.tab_max_width,
+        window_dock: file.window_dock,
+        full_height: file.full_height,
         keybindings: file.keybindings,
     }
 }
@@ -216,6 +222,8 @@ struct ConfigFileWrite {
     tab_dock: String,
     tab_max_width: f32,
     scrollback: usize,
+    window_dock: String,
+    full_height: bool,
     shell: Shell,
     background: Background,
     behavior: Behavior,
@@ -234,17 +242,24 @@ struct ThemeWrite {
 
 /// Serialize a runtime [`Config`] back to TOML that [`load_from_str`] loads
 /// back to an equivalent [`Config`] (the round-trip is this module's contract).
+/// The TOML token for a [`Dock`] value (`"top"` / `"bottom"` / `"left"` /
+/// `"right"`).
+fn dock_str(dock: Dock) -> &'static str {
+    match dock {
+        Dock::Top => "top",
+        Dock::Bottom => "bottom",
+        Dock::Left => "left",
+        Dock::Right => "right",
+    }
+}
+
 pub fn to_toml_string(cfg: &Config) -> String {
     let write = ConfigFileWrite {
-        tab_dock: match cfg.tab_dock {
-            Dock::Top => "top",
-            Dock::Bottom => "bottom",
-            Dock::Left => "left",
-            Dock::Right => "right",
-        }
-        .to_string(),
+        tab_dock: dock_str(cfg.tab_dock).to_string(),
         tab_max_width: cfg.tab_max_width,
         scrollback: cfg.scrollback,
+        window_dock: dock_str(cfg.window_dock).to_string(),
+        full_height: cfg.full_height,
         shell: cfg.shell.clone(),
         background: cfg.background.clone(),
         behavior: cfg.behavior.clone(),
@@ -411,6 +426,8 @@ active_bg = "#123456"
         let toml_str = r##"
 tab_dock = "bottom"
 tab_max_width = 220.0
+window_dock = "left"
+full_height = true
 [shell]
 command = "pwsh.exe"
 [background]
@@ -437,6 +454,8 @@ new_tab = "ctrl+shift+n"
         let cfg = crate::config::load_from_str(toml_str);
         assert_eq!(cfg.tab_dock, Dock::Bottom);
         assert_eq!(cfg.tab_max_width, 220.0);
+        assert_eq!(cfg.window_dock, Dock::Left);
+        assert!(cfg.full_height);
         assert_eq!(cfg.shell.command, "pwsh.exe");
         assert_eq!(cfg.background.opacity, 50);
         assert!(!cfg.behavior.auto_hide_on_focus_lost);
@@ -454,6 +473,8 @@ new_tab = "ctrl+shift+n"
         let cfg2 = crate::config::load_from_str(&out);
         assert_eq!(cfg2.tab_dock, Dock::Bottom);
         assert_eq!(cfg2.tab_max_width, 220.0);
+        assert_eq!(cfg2.window_dock, Dock::Left);
+        assert!(cfg2.full_height);
         assert_eq!(cfg2.shell.command, "pwsh.exe");
         assert_eq!(cfg2.background.opacity, 50);
         assert_eq!(cfg2.display.default_screen, 1);
@@ -474,6 +495,8 @@ new_tab = "ctrl+shift+n"
         let cfg2 = crate::config::load_from_str(&out);
         assert_eq!(cfg2.tab_max_width, 180.0);
         assert_eq!(cfg2.tab_dock, Dock::Top);
+        assert_eq!(cfg2.window_dock, Dock::Top);
+        assert!(!cfg2.full_height);
         assert_eq!(cfg2.scrollback, 10000);
         assert!(cfg2.keybindings.is_empty());
         assert_eq!(cfg2.theme_name, "yakuake");

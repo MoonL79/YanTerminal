@@ -285,8 +285,17 @@ pub struct Config {
     /// The resolved final theme (overrides already applied).
     pub theme: Theme,
     pub scrollback: usize,
-    /// Tab bar dock location.
+    /// Tab bar dock location. Decoupled from [`Config::window_dock`]: the tab
+    /// bar can sit on any side while the terminal window still drops from its
+    /// own configured edge.
     pub tab_dock: Dock,
+    /// Screen edge the drop-down terminal window expands from / collapses
+    /// toward (`TabDock` ≠ this: moving the tab bar never moves the window).
+    /// Default `Top`.
+    pub window_dock: Dock,
+    /// Whether the expanded window covers the full docked work-area dimension
+    /// (Ctrl+Shift+F). Default `false` (the 45% `height_ratio`).
+    pub full_height: bool,
     /// Maximum width of one tab cell (DIPs) for Top/Bottom docks; the grid
     /// column count is `floor(bar width / tab_max_width)`. Default 180.0.
     pub tab_max_width: f32,
@@ -308,6 +317,8 @@ impl Config {
             theme: Theme::default_dark(),
             scrollback: 10000,
             tab_dock: Dock::Top,
+            window_dock: Dock::Top,
+            full_height: false,
             tab_max_width: 180.0,
             keybindings: BTreeMap::new(),
         }

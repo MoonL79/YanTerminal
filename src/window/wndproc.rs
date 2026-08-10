@@ -78,9 +78,7 @@ pub unsafe extern "system" fn wndproc(
                     app.client_height = ((size >> 16) & 0xFFFF) as i32;
                     if app.client_width > 0 && app.client_height > 0 {
                         if app.settings.is_open() {
-                            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
-                                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
-                                .max(1.0) as usize;
+                            let rows = app.settings_viewport_rows();
                             app.settings.set_viewport(rows);
                         }
                         app.relayout();
@@ -203,6 +201,7 @@ pub unsafe extern "system" fn wndproc(
                         match app.settings.handle_key(vk, ctrl, shift, alt) {
                             crate::settings::PanelKeyResult::Save => app.save_settings(),
                             crate::settings::PanelKeyResult::Close => app.settings.cancel(),
+                            crate::settings::PanelKeyResult::PickFile(row) => app.pick_setting_file(row),
                             crate::settings::PanelKeyResult::Consumed => {}
                         }
                         let _ = InvalidateRect(Some(hwnd), None, true);
@@ -414,7 +413,8 @@ pub unsafe extern "system" fn wndproc(
                     if app.settings.is_open() {
                         let x = (lparam.0 & 0xFFFF) as i32 as f32;
                         let y = ((lparam.0 >> 16) & 0xFFFF) as i32 as f32;
-                        match app.settings.handle_click(x, y, app.client_width as f32, app.client_height as f32) {
+                        let ui = app.settings_ui();
+                        match app.settings.handle_click(x, y, app.client_width as f32, app.client_height as f32, &ui) {
                             crate::settings::PanelClick::Button(crate::settings::PanelButton::Save) => app.save_settings(),
                             crate::settings::PanelClick::Button(crate::settings::PanelButton::Cancel) => app.settings.cancel(),
                             _ => {}
@@ -672,9 +672,7 @@ pub unsafe extern "system" fn wndproc(
                         // every key, so we must not double-open here).
                         if !app.settings.is_open() {
                             app.settings.open(&app.config);
-                            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
-                                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
-                                .max(1.0) as usize;
+                            let rows = app.settings_viewport_rows();
                             app.settings.set_viewport(rows);
                             unsafe {
                                 let _ = InvalidateRect(Some(hwnd), None, true);
@@ -719,7 +717,9 @@ pub unsafe extern "system" fn wndproc(
                     // app lifetime, but the retract decision honors the current
                     // setting, so disabling auto-hide in the settings panel
                     // takes effect immediately.
-                    if app.config.behavior.auto_hide_on_focus_lost {
+                    // While a modal file dialog is open it owns foreground focus;
+                    // collapsing the terminal behind it would break the pick.
+                    if app.config.behavior.auto_hide_on_focus_lost && !app.file_dialog_open {
                         let fg = GetForegroundWindow();
                         let fg_is_self = fg == app.hwnd;
                         let term_mon = super::hotkey::window_monitor_id(app.hwnd);
@@ -831,6 +831,10 @@ fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
                 1.0
             };
             app.dropdown.height_ratio = ratio;
+            // Persist so the setting survives a restart (#57); the WM_TIMER
+            // tick positions the window at the new size.
+            app.config.full_height = ratio >= 1.0;
+            app.persist_config();
         }
         AppAction::ToggleVisible => {
             // F12 arrives as WM_HOTKEY, never as a WM_KEYDOWN app action, so
@@ -841,9 +845,7 @@ fn dispatch_app_action(hwnd: HWND, app: &mut App, action: AppAction) {
             // Task 6: open it on a clone of the live config and size its body
             // viewport from the current client area.
             app.settings.open(&app.config);
-            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
-                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
-                .max(1.0) as usize;
+            let rows = app.settings_viewport_rows();
             app.settings.set_viewport(rows);
             unsafe {
                 let _ = InvalidateRect(Some(hwnd), None, true);
