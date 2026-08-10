@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::Input::Ime::GCS_RESULTSTR;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, VK_CONTROL, VK_MENU, VK_PROCESSKEY, VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, VK_CAPITAL, VK_CONTROL, VK_MENU, VK_PROCESSKEY, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, PostMessageW,
@@ -215,11 +215,13 @@ pub unsafe extern "system" fn wndproc(
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
                     // GetKeyState returns i16; the high bit (pressed) is set iff
-                    // the value is negative.
+                    // the value is negative. CapsLock's low bit is its toggle
+                    // state (1 = engaged).
                     let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
                     let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
                     let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-                    match map_key_with(vk, ctrl, shift, alt, true, &app.keymap) {
+                    let caps = GetKeyState(VK_CAPITAL.0 as i32) & 1 != 0;
+                    match map_key_with(vk, ctrl, shift, alt, true, &app.keymap, caps) {
                         KeyAction::PassThrough(bytes) => {
                             if let Some(tab) = app.manager.active_mut() {
                                 let _ = tab.pty.write(&bytes);

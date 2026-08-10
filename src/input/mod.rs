@@ -69,9 +69,13 @@ pub enum KeyAction {
 ///
 /// Priority (Task 8 Step 3): strict `Ctrl+Shift` application bindings first,
 /// then plain `Ctrl+letter` → control byte (0x01–0x1a) passthrough, then
-/// printable characters via [`key_to_char`] (with the US-layout Shift
+/// printable characters via [`key_to_char`] (with the US-layout Shift/CapsLock
 /// transform applied), then special keys via [`vt_sequence`], otherwise
 /// [`KeyAction::Ignore`].
+///
+/// `caps` is the CapsLock toggle state (`GetKeyState(VK_CAPITAL) & 1`): it
+/// uppercases letters when engaged but never shifts symbols and does not
+/// invert Shift.
 ///
 /// `focused == false` suppresses application actions — a minimal sensible
 /// default; full focus semantics are Task 13's job — while leaving the
@@ -83,6 +87,7 @@ pub fn map_key_with(
     alt: bool,
     focused: bool,
     km: &Keymap,
+    caps: bool,
 ) -> KeyAction {
     // 1. Application bindings — only while the window is the keyboard target.
     if focused {
@@ -105,10 +110,10 @@ pub fn map_key_with(
         }
     }
 
-    // 3. Printable characters (unshifted base char, Shift transform applied).
+    // 3. Printable characters (unshifted base char, Shift/CapsLock transform).
     if !ctrl && !alt {
         if let Some(c) = keys::key_to_char(vk) {
-            let c = if shift { keys::shift_char(c) } else { c };
+            let c = transform_char(c, shift, caps);
             return KeyAction::PassThrough(encode_char(c));
         }
     }
@@ -116,7 +121,7 @@ pub fn map_key_with(
     // 3b. Alt+printable → ESC prefix + char (Meta sends ESC, e.g. Alt+B).
     if !ctrl && alt {
         if let Some(c) = keys::key_to_char(vk) {
-            let c = if shift { keys::shift_char(c) } else { c };
+            let c = transform_char(c, shift, caps);
             let mut bytes = vec![0x1b];
             bytes.extend(encode_char(c));
             return KeyAction::PassThrough(bytes);
@@ -130,6 +135,20 @@ pub fn map_key_with(
 
     // 5. Everything else is ignored.
     KeyAction::Ignore
+}
+
+/// The final character for a printable key. Shift applies the full US-layout
+/// transform (uppercase letters plus shifted symbols); CapsLock alone only
+/// uppercases letters — it never shifts symbols and, unlike a real Shift
+/// toggle, does not invert Shift (Shift+letter stays uppercase).
+fn transform_char(c: char, shift: bool, caps: bool) -> char {
+    if shift {
+        keys::shift_char(c)
+    } else if caps && c.is_ascii_lowercase() {
+        c.to_ascii_uppercase()
+    } else {
+        c
+    }
 }
 
 /// Generate the VT escape sequence for a special key, or `None` when `vk` is
@@ -267,7 +286,12 @@ mod tests {
     /// Map through the built-in default keymap, mirroring what `map_key`
     /// provided before it was folded into [`map_key_with`].
     fn map_default(vk: u16, ctrl: bool, shift: bool, alt: bool, focused: bool) -> KeyAction {
-        map_key_with(vk, ctrl, shift, alt, focused, &Keymap::default())
+        map_key_with(vk, ctrl, shift, alt, focused, &Keymap::default(), false)
+    }
+
+    /// Map with the CapsLock toggle engaged.
+    fn map_default_caps(vk: u16, shift: bool) -> KeyAction {
+        map_key_with(vk, false, shift, false, true, &Keymap::default(), true)
     }
 
     #[test]
@@ -396,13 +420,28 @@ mod tests {
         let km = Keymap::from_named(&over).unwrap();
         // New combo hits…
         assert_eq!(
-            map_key_with('N' as u16, true, true, false, true, &km),
+            map_key_with('N' as u16, true, true, false, true, &km, false),
             KeyAction::App(AppAction::NewTab)
         );
         // …and the old combo no longer does.
         assert_eq!(
-            map_key_with('T' as u16, true, true, false, true, &km),
+            map_key_with('T' as u16, true, true, false, true, &km, false),
             KeyAction::PassThrough(vec![0x14]) // ctrl+shift+t → falls through to control byte
         );
+    }
+
+    #[test]
+    fn caps_lock_uppercases_letters_only_and_keeps_shift() {
+        // CapsLock alone uppercases letters…
+        assert_eq!(map_default_caps('A' as u16, false), KeyAction::PassThrough(b"A".to_vec()));
+        assert_eq!(map_default_caps('Z' as u16, false), KeyAction::PassThrough(b"Z".to_vec()));
+        // …but never shifts symbols (CapsLock+1 stays '1', not '!').
+        assert_eq!(map_default_caps('1' as u16, false), KeyAction::PassThrough(b"1".to_vec()));
+        // Shift is not inverted by CapsLock: Shift+letter stays uppercase, and
+        // a real Shift still produces the shifted symbol.
+        assert_eq!(map_default_caps('A' as u16, true), KeyAction::PassThrough(b"A".to_vec()));
+        assert_eq!(map_default_caps('1' as u16, true), KeyAction::PassThrough(b"!".to_vec()));
+        // Non-letter printable (space) is unaffected.
+        assert_eq!(map_default_caps(' ' as u16, false), KeyAction::PassThrough(b" ".to_vec()));
     }
 }
