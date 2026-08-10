@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_CHAR,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_RBUTTONUP, WM_SIZE, WM_TIMER,
+    WM_RBUTTONUP, WM_SETFOCUS, WM_SIZE, WM_TIMER,
 };
 
 use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
@@ -51,9 +51,12 @@ pub unsafe extern "system" fn wndproc(
                 // The user (or the system) closed the window: exit the loop.
                 WM_DESTROY => {
                     // Stop the drop-down slide timer and release the global
-                    // F12 hotkey before tearing down.
+                    // F12 hotkey before tearing down. The settings shortcut is
+                    // normally focus-gated, but it may still be registered if
+                    // the window was destroyed while focused.
                     let _ = KillTimer(Some(hwnd), 1);
                     super::hotkey::unregister_hotkey(hwnd, super::hotkey::HOTKEY_ID);
+                    super::hotkey::unregister_hotkey(hwnd, super::hotkey::SETTINGS_HOTKEY_ID);
                     app.running = false;
                     return LRESULT(0);
                 }
@@ -374,6 +377,15 @@ pub unsafe extern "system" fn wndproc(
                     let _ = InvalidateRect(Some(hwnd), None, true);
                     return LRESULT(0);
                 }
+                // Gaining keyboard focus re-arms the focus-gated settings
+                // shortcut (see `App::sync_settings_hotkey`). A hotkey is the
+                // only way to receive Ctrl+, while the IME is in Chinese mode
+                // (it swallows the WM_KEYDOWN entirely); registering only while
+                // focused keeps the combo free in every other app.
+                WM_SETFOCUS => {
+                    app.register_settings_hotkey();
+                    return LRESULT(0);
+                }
                 // Losing focus ends any composition: Windows cancels the active
                 // IME composition on a focus change, but not every IME posts a
                 // matching WM_IME_ENDCOMPOSITION. Resetting here guarantees the
@@ -385,6 +397,11 @@ pub unsafe extern "system" fn wndproc(
                         "KILLFOCUS composing={} pending={}",
                         app.ime.composing, app.ime.pending_ime_char
                     ));
+                    // The settings shortcut is focus-gated: drop it as soon as
+                    // focus leaves (WM_SETFOCUS re-arms it). Explicit rather
+                    // than `sync_settings_hotkey` because GetForegroundWindow
+                    // may still name this window during the activation hand-off.
+                    super::hotkey::unregister_hotkey(hwnd, super::hotkey::SETTINGS_HOTKEY_ID);
                     app.ime.composing = false;
                     app.ime.pending_ime_char = false;
                     app.ime.surrogate_high = None;
@@ -646,6 +663,22 @@ pub unsafe extern "system" fn wndproc(
                         app.dropdown.toggle();
                         if expanding {
                             let _ = SetForegroundWindow(hwnd);
+                        }
+                    } else if wparam.0 as i32 == super::hotkey::SETTINGS_HOTKEY_ID {
+                        // Focus-gated settings shortcut (see
+                        // `App::sync_settings_hotkey`): registered only while
+                        // this window is focused, and a no-op when the panel is
+                        // already open (in that state the WM_KEYDOWN arm owns
+                        // every key, so we must not double-open here).
+                        if !app.settings.is_open() {
+                            app.settings.open(&app.config);
+                            let rows = ((app.client_height as f32 - crate::settings::SETTINGS_HEADER_H
+                                - crate::settings::SETTINGS_FOOTER_H) / crate::settings::SETTINGS_ROW_H)
+                                .max(1.0) as usize;
+                            app.settings.set_viewport(rows);
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, true);
+                            }
                         }
                     }
                     return LRESULT(0);

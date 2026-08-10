@@ -47,6 +47,14 @@ use crate::terminal::pty::WM_APP_FG_CHANGED;
 /// value `1` with the 8 ms drop-down slide timer without conflict.
 pub const HOTKEY_ID: i32 = 1;
 
+/// Identifier for the settings shortcut (default Ctrl+,).
+///
+/// Unlike [`HOTKEY_ID`] this is registered only while the window has keyboard
+/// focus (see `App::sync_settings_hotkey`): the MS Pinyin IME swallows the
+/// Ctrl+, WM_KEYDOWN entirely, so the only way to receive it is a hotkey —
+/// but a *global* registration would steal the combo from other apps.
+pub const SETTINGS_HOTKEY_ID: i32 = 2;
+
 /// [`MONITOR_CACHE`]'s contents.
 #[derive(Default)]
 struct MonitorCache {
@@ -212,7 +220,7 @@ pub fn register_hotkey(hwnd: HWND, id: i32, combo: &Combo) -> io::Result<()> {
     Ok(())
 }
 
-/// Unregister the F12 global hotkey. A no-op if it was never registered.
+/// Unregister a global hotkey. A no-op if it was never registered.
 pub fn unregister_hotkey(hwnd: HWND, id: i32) {
     unsafe {
         let _ = UnregisterHotKey(Some(hwnd), id);

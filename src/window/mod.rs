@@ -24,10 +24,10 @@ use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
-    GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-    WS_VISIBLE,
+    CreateWindowExW, DispatchMessageW, GetClientRect, GetForegroundWindow, GetMessageW,
+    RegisterClassW, SetTimer, SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND,
+    WINEVENT_OUTOFCONTEXT, GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::PCWSTR;
 
@@ -74,6 +74,10 @@ pub struct App {
     keymap: Keymap,
     /// The live global hotkey combo.
     hotkey_combo: Combo,
+    /// The `open_settings` combo (default Ctrl+,), registered as a hotkey only
+    /// while the window has focus (see [`App::sync_settings_hotkey`]). Kept
+    /// separate from `hotkey_combo` because its lifetime is focus-gated.
+    settings_combo: Combo,
     /// The settings panel state machine; opened via `AppAction::OpenSettings`
     /// (Ctrl+,) and painted by `Renderer::draw_settings` (Task 7).
     settings: SettingsPanel,
@@ -198,6 +202,7 @@ impl App {
             tab_drag: None,
             mouse: MouseState::default(),
             hotkey_combo: hotkey_combo_from(config),
+            settings_combo: settings_combo_from(config),
             settings: SettingsPanel::new(),
             ime: ime::Ime::new(),
         };
@@ -268,6 +273,9 @@ impl App {
         if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID, &self.hotkey_combo) {
             log::error!("failed to register global hotkey {}: {e}", self.hotkey_combo.format());
         }
+        // Register the settings shortcut if this window starts with focus
+        // (WM_SETFOCUS / WM_KILLFOCUS keep it in sync afterwards).
+        self.sync_settings_hotkey();
         // Listen for foreground changes so the drop-down auto-retracts when
         // focus moves to another window on the same monitor (or anywhere, for
         // Global scope). WINEVENT_OUTOFCONTEXT runs the callback on a system
@@ -461,6 +469,44 @@ impl App {
         }
     }
 
+    /// Register the settings shortcut (default Ctrl+,) as a hotkey while this
+    /// window has keyboard focus, unregistering it otherwise.
+    ///
+    /// The MS Pinyin IME swallows the Ctrl+, combo entirely when Chinese input
+    /// is active — no WM_KEYDOWN for the comma ever reaches the app — so the
+    /// only way to receive it is a hotkey, which the system resolves before
+    /// TranslateMessage/IME. Registering it globally would steal Ctrl+, from
+    /// other apps (Edge uses it for its own settings), hence the focus gating:
+    /// WM_SETFOCUS / WM_KILLFOCUS call this, as do `run` (startup) and
+    /// `apply_config` (a rebind in the settings panel).
+    pub(crate) fn sync_settings_hotkey(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        if unsafe { GetForegroundWindow() } == self.hwnd {
+            self.register_settings_hotkey();
+        } else {
+            hotkey::unregister_hotkey(self.hwnd, hotkey::SETTINGS_HOTKEY_ID);
+        }
+    }
+
+    /// Register the settings shortcut as a hotkey, tolerating a
+    /// re-registration (ERROR_HOTKEY_ALREADY_REGISTERED) which just means it is
+    /// already armed — reachable because `run` arms it on startup and the
+    /// initial WM_SETFOCUS fires right after.
+    fn register_settings_hotkey(&self) {
+        match hotkey::register_hotkey(self.hwnd, hotkey::SETTINGS_HOTKEY_ID, &self.settings_combo)
+        {
+            Ok(()) => {}
+            // ERROR_HOTKEY_ALREADY_REGISTERED (1409): already armed, the
+            // desired end state rather than a failure.
+            Err(e) if e.raw_os_error() == Some(1409) => {}
+            Err(e) => {
+                log::warn!("register settings hotkey {} failed: {e}", self.settings_combo.format());
+            }
+        }
+    }
+
     /// Apply `cfg` as the live configuration: font (rebuild), theme,
     /// background (rebuild the layer), keymap + global hotkey (re-register),
     /// and relayout (tab_max_width may have changed). Restart-only fields
@@ -484,6 +530,10 @@ impl App {
         if let Err(e) = hotkey::register_hotkey(self.hwnd, hotkey::HOTKEY_ID, &self.hotkey_combo) {
             log::error!("re-register hotkey {} failed: {e}", self.hotkey_combo.format());
         }
+        // The settings shortcut may have been rebound; re-sync (re-registers if
+        // focused, unregisters if not).
+        self.settings_combo = settings_combo_from(cfg);
+        self.sync_settings_hotkey();
         self.relayout();
     }
 }
@@ -515,4 +565,10 @@ pub(crate) fn to_io(e: windows::core::Error) -> io::Error {
 fn hotkey_combo_from(config: &Config) -> Combo {
     Combo::parse(config.keybindings.get("toggle_visible").map(String::as_str).unwrap_or("f12"))
         .unwrap_or(Combo { vk: 0x7B, ctrl: false, shift: false, alt: false })
+}
+
+/// The `open_settings` combo from the config's keybindings (default Ctrl+,).
+fn settings_combo_from(config: &Config) -> Combo {
+    Combo::parse(config.keybindings.get("open_settings").map(String::as_str).unwrap_or("ctrl+,"))
+        .unwrap_or(Combo { vk: 0xBC, ctrl: true, shift: false, alt: false })
 }

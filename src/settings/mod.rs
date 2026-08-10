@@ -66,7 +66,11 @@ pub enum ValueKind {
 /// One row of the current category, reconstructed from the working config.
 #[derive(Debug, Clone)]
 pub struct Field {
+    /// Chinese display label (rendered by the settings UI).
     pub label: String,
+    /// Internal config key. `apply_value` / `apply_color` match on THIS, not
+    /// the display label, so localizing the label can't break config writes.
+    pub key: String,
     pub value: FieldValue,
     pub kind: ValueKind,
     /// `true` = saving marks this "(重启后生效)" (written to TOML, not applied live).
@@ -218,49 +222,49 @@ impl SettingsPanel {
         match self.category {
             Category::General => {
                 let c = &self.config;
-                v.push(field("shell.command", FieldValue::Text(c.shell.command.clone()), ValueKind::Text, true, None));
-                v.push(field("shell.args", FieldValue::Text(c.shell.args.join(" ")), ValueKind::Text, true, None));
-                v.push(field("starting_directory", FieldValue::Text(c.shell.starting_directory.clone().unwrap_or_default()), ValueKind::Text, true, None));
-                v.push(field("tab_dock", FieldValue::Enum(dock_index(c.tab_dock)), ValueKind::Enum(vec!["top".into(), "bottom".into(), "left".into(), "right".into()]), true, None));
-                v.push(field("tab_max_width", FieldValue::Num(c.tab_max_width), ValueKind::Num(60.0, 1000.0), false, None));
-                v.push(field("scrollback", FieldValue::Num(c.scrollback as f32), ValueKind::Num(0.0, 1_000_000.0), true, None));
+                v.push(field("shell.command", "Shell 命令", FieldValue::Text(c.shell.command.clone()), ValueKind::Text, true, None));
+                v.push(field("shell.args", "Shell 参数", FieldValue::Text(c.shell.args.join(" ")), ValueKind::Text, true, None));
+                v.push(field("starting_directory", "启动目录", FieldValue::Text(c.shell.starting_directory.clone().unwrap_or_default()), ValueKind::Text, true, None));
+                v.push(field("tab_dock", "标签页停靠位置", FieldValue::Enum(dock_index(c.tab_dock)), ValueKind::Enum(vec!["顶部".into(), "底部".into(), "左侧".into(), "右侧".into()]), true, None));
+                v.push(field("tab_max_width", "标签页最大宽度", FieldValue::Num(c.tab_max_width), ValueKind::Num(60.0, 1000.0), false, None));
+                v.push(field("scrollback", "回滚缓冲行数", FieldValue::Num(c.scrollback as f32), ValueKind::Num(0.0, 1_000_000.0), true, None));
             }
             Category::Appearance => {
                 let c = &self.config;
-                v.push(field("font.family", FieldValue::Text(c.font.family.clone()), ValueKind::Text, false, None));
-                v.push(field("font.size", FieldValue::Num(c.font.size), ValueKind::Num(6.0, 32.0), false, None));
-                v.push(field("font.weight", FieldValue::Num(c.font.weight as f32), ValueKind::Num(100.0, 900.0), false, None));
-                v.push(field("theme.name", FieldValue::Text(c.theme_name.clone()), ValueKind::Text, false, None));
-                v.push(field("background.opacity", FieldValue::Num(c.background.opacity as f32), ValueKind::Num(0.0, 100.0), false, None));
-                v.push(field("background.image", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::Text, false, None));
-                v.push(field("image_fit", FieldValue::Enum(fit_index(c.background.image_fit)), ValueKind::Enum(vec!["cover".into(), "stretch".into(), "tile".into()]), false, None));
-                v.push(color_field("background", c.theme.background));
-                v.push(color_field("foreground", c.theme.foreground));
-                v.push(color_field("cursor", c.theme.cursor));
-                v.push(color_field("selection_bg", c.theme.selection_bg));
-                v.push(color_field("selection_fg", c.theme.selection_fg));
+                v.push(field("font.family", "字体", FieldValue::Text(c.font.family.clone()), ValueKind::Text, false, None));
+                v.push(field("font.size", "字号", FieldValue::Num(c.font.size), ValueKind::Num(6.0, 32.0), false, None));
+                v.push(field("font.weight", "字重", FieldValue::Num(c.font.weight as f32), ValueKind::Num(100.0, 900.0), false, None));
+                v.push(field("theme.name", "配色主题", FieldValue::Text(c.theme_name.clone()), ValueKind::Text, false, None));
+                v.push(field("background.opacity", "背景不透明度", FieldValue::Num(c.background.opacity as f32), ValueKind::Num(0.0, 100.0), false, None));
+                v.push(field("background.image", "背景图片", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::Text, false, None));
+                v.push(field("image_fit", "图片适配方式", FieldValue::Enum(fit_index(c.background.image_fit)), ValueKind::Enum(vec!["铺满".into(), "拉伸".into(), "平铺".into()]), false, None));
+                v.push(color_field("background", "背景色", c.theme.background));
+                v.push(color_field("foreground", "前景色", c.theme.foreground));
+                v.push(color_field("cursor", "光标颜色", c.theme.cursor));
+                v.push(color_field("selection_bg", "选区背景色", c.theme.selection_bg));
+                v.push(color_field("selection_fg", "选区前景色", c.theme.selection_fg));
                 for (i, name) in ANSI_NAMES.iter().enumerate() {
-                    v.push(color_field(&format!("normal.{name}"), c.theme.normal[i]));
+                    v.push(color_field(&format!("normal.{name}"), &format!("标准色·{}", CN_COLORS[i]), c.theme.normal[i]));
                 }
                 for (i, name) in ANSI_NAMES.iter().enumerate() {
-                    v.push(color_field(&format!("bright.{name}"), c.theme.bright[i]));
+                    v.push(color_field(&format!("bright.{name}"), &format!("亮色·{}", CN_COLORS[i]), c.theme.bright[i]));
                 }
-                v.push(color_field("tab_bar.active_bg", c.theme.tab_bar.active_bg));
-                v.push(color_field("tab_bar.active_fg", c.theme.tab_bar.active_fg));
-                v.push(color_field("tab_bar.inactive_bg", c.theme.tab_bar.inactive_bg));
-                v.push(color_field("tab_bar.inactive_fg", c.theme.tab_bar.inactive_fg));
+                v.push(color_field("tab_bar.active_bg", "标签栏·激活背景", c.theme.tab_bar.active_bg));
+                v.push(color_field("tab_bar.active_fg", "标签栏·激活前景", c.theme.tab_bar.active_fg));
+                v.push(color_field("tab_bar.inactive_bg", "标签栏·未激活背景", c.theme.tab_bar.inactive_bg));
+                v.push(color_field("tab_bar.inactive_fg", "标签栏·未激活前景", c.theme.tab_bar.inactive_fg));
             }
             Category::Behavior => {
                 let c = &self.config;
-                v.push(field("auto_hide_on_focus_lost", FieldValue::Bool(c.behavior.auto_hide_on_focus_lost), ValueKind::Bool, false, None));
-                v.push(field("focus_lost_scope", FieldValue::Enum(scope_index(c.behavior.focus_lost_scope)), ValueKind::Enum(vec!["currentmonitor".into(), "global".into()]), false, None));
-                v.push(field("follow_mouse_screen", FieldValue::Bool(c.display.follow_mouse_screen), ValueKind::Bool, false, None));
-                v.push(field("default_screen", FieldValue::Num(c.display.default_screen as f32), ValueKind::Num(0.0, 15.0), false, None));
+                v.push(field("auto_hide_on_focus_lost", "失焦自动隐藏", FieldValue::Bool(c.behavior.auto_hide_on_focus_lost), ValueKind::Bool, false, None));
+                v.push(field("focus_lost_scope", "失焦隐藏范围", FieldValue::Enum(scope_index(c.behavior.focus_lost_scope)), ValueKind::Enum(vec!["当前显示器".into(), "全局".into()]), false, None));
+                v.push(field("follow_mouse_screen", "跟随鼠标所在显示器", FieldValue::Bool(c.display.follow_mouse_screen), ValueKind::Bool, false, None));
+                v.push(field("default_screen", "默认显示器编号", FieldValue::Num(c.display.default_screen as f32), ValueKind::Num(0.0, 15.0), false, None));
             }
             Category::Keybindings => {
                 for &(name, _) in ACTION_NAMES {
                     let combo = self.config.keybindings.get(name).cloned().unwrap_or_else(|| default_combo(name).to_string());
-                    v.push(field(name, FieldValue::Key(combo), ValueKind::Key, false, Some(name)));
+                    v.push(field(name, action_label(name), FieldValue::Key(combo), ValueKind::Key, false, Some(name)));
                 }
             }
         }
@@ -451,7 +455,7 @@ impl SettingsPanel {
             self.config.keybindings.insert(name.to_string(), s);
             return Ok(());
         }
-        match (self.category, field.label.as_str(), value) {
+        match (self.category, field.key.as_str(), value) {
             (Category::General, "shell.command", FieldValue::Text(s)) => self.config.shell.command = s,
             (Category::General, "shell.args", FieldValue::Text(s)) => self.config.shell.args = s.split_whitespace().map(str::to_string).collect(),
             (Category::General, "starting_directory", FieldValue::Text(s)) => {
@@ -473,7 +477,7 @@ impl SettingsPanel {
             (Category::Appearance, "image_fit", FieldValue::Enum(i)) => {
                 self.config.background.image_fit = match i { 1 => Fit::Stretch, 2 => Fit::Tile, _ => Fit::Cover };
             }
-            (Category::Appearance, label, FieldValue::Color(c)) => self.apply_color(label, c),
+            (Category::Appearance, key, FieldValue::Color(c)) => self.apply_color(key, c),
             (Category::Behavior, "auto_hide_on_focus_lost", FieldValue::Bool(b)) => self.config.behavior.auto_hide_on_focus_lost = b,
             (Category::Behavior, "focus_lost_scope", FieldValue::Enum(i)) => {
                 self.config.behavior.focus_lost_scope = if i == 0 { FocusScope::CurrentMonitor } else { FocusScope::Global };
@@ -524,18 +528,48 @@ impl SettingsPanel {
 
 const ANSI_NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
+/// Chinese names for the eight ANSI colors, indexed like `ANSI_NAMES`.
+const CN_COLORS: [&str; 8] = ["黑", "红", "绿", "黄", "蓝", "品红", "青", "白"];
+
+/// Chinese display name for a keybinding action (the Keybindings rows).
+fn action_label(name: &str) -> &'static str {
+    match name {
+        "toggle_visible" => "显示/隐藏窗口",
+        "new_tab" => "新建标签页",
+        "close_tab" => "关闭标签页",
+        "quit" => "退出",
+        "copy" => "复制",
+        "paste" => "粘贴",
+        "paste2" => "粘贴(备用)",
+        "toggle_full_height" => "切换全高",
+        "move_tab_up" => "标签页上移",
+        "move_tab_down" => "标签页下移",
+        "move_tab_left" => "标签页左移",
+        "move_tab_right" => "标签页右移",
+        "navigate_up" => "向上切换标签页",
+        "navigate_down" => "向下切换标签页",
+        "navigate_left" => "向左切换标签页",
+        "navigate_right" => "向右切换标签页",
+        "zoom_in" => "放大字号",
+        "zoom_out" => "缩小字号",
+        "open_settings" => "打开设置",
+        _ => "未知操作",
+    }
+}
+
 fn field(
+    key: &str,
     label: &str,
     value: FieldValue,
     kind: ValueKind,
     restart: bool,
     action: Option<&'static str>,
 ) -> Field {
-    Field { label: label.to_string(), value, kind, restart, action }
+    Field { label: label.to_string(), key: key.to_string(), value, kind, restart, action }
 }
 
-fn color_field(label: &str, color: Rgb) -> Field {
-    field(label, FieldValue::Color(color), ValueKind::Color, false, None)
+fn color_field(key: &str, label: &str, color: Rgb) -> Field {
+    field(key, label, FieldValue::Color(color), ValueKind::Color, false, None)
 }
 
 fn dock_index(dock: Dock) -> usize {
@@ -699,11 +733,14 @@ mod tests {
     fn general_fields_have_expected_shape() {
         let p = open_panel(&default_config());
         let f = p.fields();
-        let labels: Vec<&str> = f.iter().map(|x| x.label.as_str()).collect();
-        assert_eq!(labels, [
+        let keys: Vec<&str> = f.iter().map(|x| x.key.as_str()).collect();
+        assert_eq!(keys, [
             "shell.command", "shell.args", "starting_directory", "tab_dock",
             "tab_max_width", "scrollback",
         ]);
+        // The rows render Chinese display labels, not raw config keys.
+        let labels: Vec<&str> = f.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(labels, ["Shell 命令", "Shell 参数", "启动目录", "标签页停靠位置", "标签页最大宽度", "回滚缓冲行数"]);
         // restart markers: shell.*, tab_dock, scrollback are restart-only.
         assert_eq!(f[0].restart, true);  // shell.command
         assert_eq!(f[3].restart, true);  // tab_dock
@@ -720,11 +757,16 @@ mod tests {
         let count = f.len();
         // 7 non-color rows + 5 simple colors + 16 ANSI + 4 tab_bar.
         assert_eq!(count, 7 + 5 + 16 + 4);
-        let colors: Vec<&str> = f.iter().filter(|x| matches!(x.kind, ValueKind::Color)).map(|x| x.label.as_str()).collect();
+        let colors: Vec<&str> = f.iter().filter(|x| matches!(x.kind, ValueKind::Color)).map(|x| x.key.as_str()).collect();
         assert_eq!(colors.len(), 25);
         assert!(colors.contains(&"normal.red"));
         assert!(colors.contains(&"bright.black"));
         assert!(colors.contains(&"tab_bar.active_bg"));
+        // Color rows render Chinese labels ("标准色·红", "亮色·黑", …).
+        let color_labels: Vec<&str> = f.iter().filter(|x| matches!(x.kind, ValueKind::Color)).map(|x| x.label.as_str()).collect();
+        assert!(color_labels.contains(&"标准色·红"));
+        assert!(color_labels.contains(&"亮色·黑"));
+        assert!(color_labels.contains(&"标签栏·激活背景"));
         assert!(f.iter().all(|x| !x.restart), "appearance has no restart rows");
     }
 
