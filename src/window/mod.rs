@@ -25,7 +25,7 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DispatchMessageW, GetClientRect, GetMessageW, RegisterClassW, SetTimer,
-    SetWindowLongPtrW, TranslateMessage, CS_IME, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+    SetWindowLongPtrW, TranslateMessage, EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
     GWLP_USERDATA, MSG, WNDCLASS_STYLES, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_VISIBLE,
 };
@@ -106,12 +106,16 @@ impl App {
         let hinstance = HINSTANCE(unsafe { GetModuleHandleW(None) }.map_err(to_io)?.0);
 
         // Register the window class. hbrBackground stays null: the client area
-        // is drawn by the DirectComposition swap chain, never by GDI. CS_IME
-        // marks the class as IME-capable so WM_IME_* messages reach the wndproc
-        // and TranslateMessage routes IME keystrokes into composition.
+        // is drawn by the DirectComposition swap chain, never by GDI. The class
+        // is intentionally NOT CS_IME: for a plain class the system runs the
+        // default IME window, so composition and candidate selection work out
+        // of the box (verified against a CS_IME build where the IME went dead)
+        // and committed text reaches the app as WM_CHAR (TSF IMEs) or
+        // WM_IME_CHAR (legacy IMM). The wndproc still handles WM_IME_* when an
+        // IMM IME delivers them, and VK_PROCESSKEY still routes to DefWindowProc.
         let class_name = to_wide(CLASS_NAME);
         let wndclass = WNDCLASSW {
-            style: WNDCLASS_STYLES(0) | CS_IME,
+            style: WNDCLASS_STYLES(0),
             lpfnWndProc: Some(wndproc::wndproc),
             cbClsExtra: 0,
             cbWndExtra: 0,

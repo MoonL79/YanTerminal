@@ -1,16 +1,28 @@
 //! Win32 IME integration for CJK (Chinese/Japanese/Korean) text input.
 //!
-//! The window class is registered with `CS_IME` (see [`super::App::new`]) and
-//! the wndproc routes the `WM_IME_*` messages here. The system-owned
-//! composition window does the preedit (candidate-list) display — this module
-//! only keeps that window positioned at the terminal cursor and delivers the
-//! committed string to the active tab's PTY as UTF-8.
+//! The window class is deliberately NOT `CS_IME` (see [`super::App::new`]), so
+//! the system's default IME window owns the composition / candidate display
+//! and the input method stays selectable — a CS_IME build regressed exactly
+//! that (the IME went dead). Committed text arrives through one of two paths,
+//! both written to the active tab's PTY as UTF-8:
 //!
-//! Two commit paths exist across IME generations and both are covered:
-//! TSF-based IMEs (modern MS Pinyin, etc.) deliver the committed text via
-//! `GCS_RESULTSTR` on `WM_IME_COMPOSITION`; legacy GDI IMEs post `WM_IME_CHAR`
-//! per UTF-16 code unit instead. [`Ime::pending_ime_char`] bridges the two so
-//! a text that arrives through both paths is written exactly once.
+//! * TSF IMEs (modern MS Pinyin, etc.) post the confirmed string as `WM_CHAR`
+//!   code units (non-ASCII) — the wndproc's `WM_CHAR` arm routes them here.
+//! * Legacy GDI IMEs post `WM_IME_CHAR` per UTF-16 code unit, or deliver
+//!   `GCS_RESULTSTR` on `WM_IME_COMPOSITION`.
+//!
+//! [`Ime::pending_ime_char`] dedups a text that arrives through both a
+//! `GCS_RESULTSTR` commit and a follow-up `WM_IME_CHAR` / `WM_CHAR`. The
+//! composition window is kept positioned at the terminal cursor via the Imm*
+//! APIs (IMM IMEs only; TSF positions its own UI).
+//!
+//! [`Ime::log`] writes a line-per-event diagnostic trail to
+//! `%LOCALAPPDATA%\YanTerminal\ime.log` so a broken IME session can be
+//! analyzed after the fact.
+
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::UI::Input::Ime::{
@@ -19,6 +31,30 @@ use windows::Win32::UI::Input::Ime::{
 };
 
 use super::App;
+
+/// Append-only IME diagnostic log, opened lazily on first use and flushed on
+/// every line. Lives in `%LOCALAPPDATA%\YanTerminal\ime.log` so an IME failure
+/// can be reconstructed after the fact (the process has no console for
+/// `log::info!`). Appending a line is non-fatal on any I/O error.
+static IME_LOG: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+/// Append one line to the IME diagnostic log (see [`IME_LOG`]).
+pub fn log(msg: &str) {
+    let log = IME_LOG.get_or_init(|| {
+        let base = std::env::var("LOCALAPPDATA").unwrap_or_else(|_| {
+            std::env::temp_dir().to_string_lossy().into_owned()
+        });
+        let dir = std::path::Path::new(&base).join("YanTerminal");
+        let _ = std::fs::create_dir_all(&dir);
+        Mutex::new(OpenOptions::new().create(true).append(true).open(dir.join("ime.log")).ok())
+    });
+    if let Ok(mut guard) = log.lock() {
+        if let Some(f) = guard.as_mut() {
+            let _ = writeln!(f, "{msg}");
+            let _ = f.flush();
+        }
+    }
+}
 
 /// IME state the app tracks across composition sessions.
 pub struct Ime {

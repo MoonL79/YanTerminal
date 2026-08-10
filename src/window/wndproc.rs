@@ -212,6 +212,11 @@ pub unsafe extern "system" fn wndproc(
                     // the composition. (The settings panel above owns all keys,
                     // so this never runs while it is open.)
                     if vk == VK_PROCESSKEY.0 || app.ime.composing {
+                        ime::log(&format!(
+                            "KEYDOWN->ime vk=0x{vk:02X} processkey={} composing={}",
+                            vk == VK_PROCESSKEY.0,
+                            app.ime.composing
+                        ));
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
                     // GetKeyState returns i16; the high bit (pressed) is set iff
@@ -256,23 +261,45 @@ pub unsafe extern "system" fn wndproc(
                     }
                     return LRESULT(0);
                 }
-                // TranslateMessage synthesizes WM_CHAR from the WM_KEYDOWN we
-                // already handled; swallow it so characters are not doubled.
-                WM_CHAR => return LRESULT(0),
-                // IME composition (the class is CS_IME). The system-owned
-                // composition window displays the preedit; this proc keeps it
-                // positioned at the terminal cursor and writes the committed
-                // string into the active tab's PTY. Because the app does NOT
-                // draw the preedit itself, START/END and non-result
-                // COMPOSITION messages are forwarded to DefWindowProc (which
-                // routes them to the default IME window and returns its value)
-                // so the system composition window is shown and repainted —
-                // swallowing them makes the IME appear dead. Only the commit
-                // (GCS_RESULTSTR) is owned here, returning nonzero so the
-                // system does not also generate WM_IME_CHAR for the same text.
-                // The settings panel has no IME input; during it the messages
-                // still reach DefWindowProc but no text reaches the PTY.
+                // TranslateMessage synthesizes WM_CHAR from a WM_KEYDOWN we
+                // already wrote to the PTY, so ASCII chars (and control bytes)
+                // are swallowed to avoid doubling. The exception: committed IME
+                // text. The class is not CS_IME, so the system's default IME
+                // window does the composition and TSF IMEs (MS Pinyin) deliver
+                // the confirmed string as WM_CHAR carrying non-ASCII code
+                // units. Those pass through to the PTY. `pending_ime_char`
+                // guards the rare case where the same text also arrived via
+                // GCS_RESULTSTR on WM_IME_COMPOSITION.
+                WM_CHAR => {
+                    let ch = wparam.0 as u16;
+                    if app.ime.pending_ime_char {
+                        ime::log(&format!("CHAR u=0x{ch:04X} swallow (was in GCS_RESULTSTR)"));
+                        app.ime.pending_ime_char = false;
+                        return LRESULT(0);
+                    }
+                    if ch >= 0x80 {
+                        ime::log(&format!("CHAR u=0x{ch:04X} -> write (IME commit)"));
+                        ime::write_ime_char(app, ch);
+                        let _ = InvalidateRect(Some(hwnd), None, true);
+                    }
+                    return LRESULT(0);
+                }
+                // IME composition — a belt-and-suspenders path. The class is
+                // NOT CS_IME, so TSF IMEs never send these; a legacy IMM IME
+                // may still deliver its composition here, and forwarding to
+                // DefWindowProc keeps the system default IME window shown and
+                // repainted. Only the commit (GCS_RESULTSTR) is owned here:
+                // the committed string is written to the active tab's PTY and
+                // a nonzero return tells the system not to also post
+                // WM_IME_CHAR for the same text (`pending_ime_char` is the
+                // fallback if it posts anyway). The settings panel has no IME
+                // input; during it the messages still reach DefWindowProc but
+                // no text reaches the PTY.
                 WM_IME_STARTCOMPOSITION => {
+                    ime::log(&format!(
+                        "STARTCOMPOSITION settings={}",
+                        app.settings.is_open()
+                    ));
                     if !app.settings.is_open() {
                         app.ime.composing = true;
                         app.ime.pending_ime_char = false;
@@ -290,7 +317,11 @@ pub unsafe extern "system" fn wndproc(
                     if app.settings.is_open() {
                         return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
-                    if lparam.0 as u32 & GCS_RESULTSTR.0 != 0 {
+                    let flags = lparam.0 as u32;
+                    if flags & GCS_RESULTSTR.0 != 0 {
+                        ime::log(&format!(
+                            "COMPOSITION commit flags=0x{flags:08X} -> commit_result"
+                        ));
                         ime::commit_result(hwnd, app);
                         app.ime.composing = false;
                         app.ime.pending_ime_char = true;
@@ -303,12 +334,17 @@ pub unsafe extern "system" fn wndproc(
                     }
                     // Preedit still building: keep the composition window at
                     // the cursor, then forward for the repaint.
+                    ime::log(&format!(
+                        "COMPOSITION preedit flags=0x{flags:08X} pos_ok={}",
+                        app.ime_cursor_rect().is_some()
+                    ));
                     if let Some(r) = app.ime_cursor_rect() {
                         ime::position_at(hwnd, r);
                     }
                     return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 WM_IME_ENDCOMPOSITION => {
+                    ime::log("ENDCOMPOSITION");
                     app.ime.composing = false;
                     app.ime.pending_ime_char = false;
                     app.ime.surrogate_high = None;
@@ -318,6 +354,7 @@ pub unsafe extern "system" fn wndproc(
                 // per WM_IME_CHAR; this is the fallback path when the commit
                 // did not arrive as GCS_RESULTSTR.
                 WM_IME_CHAR => {
+                    ime::log(&format!("IME_CHAR u=0x{:04X} pending={}", wparam.0 as u16, app.ime.pending_ime_char));
                     if app.settings.is_open() {
                         return LRESULT(0);
                     }
@@ -338,6 +375,10 @@ pub unsafe extern "system" fn wndproc(
                 // route every later WM_KEYDOWN to DefWindowProc, starving the
                 // terminal of input).
                 WM_KILLFOCUS => {
+                    ime::log(&format!(
+                        "KILLFOCUS composing={} pending={}",
+                        app.ime.composing, app.ime.pending_ime_char
+                    ));
                     app.ime.composing = false;
                     app.ime.pending_ime_char = false;
                     app.ime.surrogate_high = None;
