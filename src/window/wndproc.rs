@@ -272,6 +272,12 @@ pub unsafe extern "system" fn wndproc(
                 // GCS_RESULTSTR on WM_IME_COMPOSITION.
                 WM_CHAR => {
                     let ch = wparam.0 as u16;
+                    // The settings panel has no text input: no IME commit may
+                    // reach the shell while it is open (the WM_KEYDOWN arm
+                    // above owns every key in that state).
+                    if app.settings.is_open() {
+                        return LRESULT(0);
+                    }
                     if app.ime.pending_ime_char {
                         ime::log(&format!("CHAR u=0x{ch:04X} swallow (was in GCS_RESULTSTR)"));
                         app.ime.pending_ime_char = false;
