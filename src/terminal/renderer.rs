@@ -28,8 +28,8 @@ use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{
     D2D1CreateDevice, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-    D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Bitmap1, ID2D1Device, ID2D1DeviceContext, ID2D1Image,
-    ID2D1RenderTarget, ID2D1SolidColorBrush,
+    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_NONE, ID2D1Bitmap1, ID2D1Device,
+    ID2D1DeviceContext, ID2D1Image, ID2D1RenderTarget, ID2D1SolidColorBrush,
 };
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL};
 use windows::Win32::Graphics::Direct3D11::{
@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::DirectComposition::{
     DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual,
 };
-use windows::Win32::Graphics::DirectWrite::IDWriteTextLayout;
+use windows::Win32::Graphics::DirectWrite::{DWRITE_WORD_WRAPPING_NO_WRAP, IDWriteTextLayout};
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
 };
@@ -411,24 +411,30 @@ impl Renderer {
             }
             .map_err(to_io)?;
 
-            // Title text, left-aligned with a small pad.
+            // Title text, left-aligned with a small pad. The layout is sized
+            // to the space between the pad and the close button, forced onto a
+            // single line (NO_WRAP) and drawn clipped (CLIP) so a long title
+            // truncates at the cell edge instead of bleeding into the
+            // neighboring cells or past the bar.
             if !cell.title.is_empty() {
+                let title_w = (cw - 4.0 - 14.0).max(0.0);
                 let text: Vec<u16> = cell.title.encode_utf16().collect();
                 let layout: IDWriteTextLayout = unsafe {
-                    self.font.factory.CreateTextLayout(&text, &self.font.text_format, cw, ch)
+                    self.font.factory.CreateTextLayout(&text, &self.font.text_format, title_w, ch)
                 }
                 .map_err(to_io)?;
+                unsafe { let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP); }
                 unsafe {
                     self.render_target.DrawTextLayout(
                         windows_numerics::Vector2 { X: cx + 4.0, Y: cy },
                         &layout,
                         &fg_brush,
-                        D2D1_DRAW_TEXT_OPTIONS_NONE,
+                        D2D1_DRAW_TEXT_OPTIONS_CLIP,
                     );
                 }
             }
 
-            // Close "×" at the cell's top-right corner.
+            // Close "×" at the cell's top-right corner, clipped to the cell.
             let close_text: Vec<u16> = "×".encode_utf16().collect();
             let close_layout: IDWriteTextLayout = unsafe {
                 self.font
@@ -441,7 +447,7 @@ impl Renderer {
                     windows_numerics::Vector2 { X: cx + cw - 14.0, Y: cy },
                     &close_layout,
                     &fg_brush,
-                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
                 );
             }
         }

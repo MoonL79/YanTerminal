@@ -21,9 +21,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetForegroundWindow, GetWindowLongPtrW, KillTimer, PostMessageW,
     SetForegroundWindow, SetWindowPos, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOZORDER,
     SWP_SHOWWINDOW, GWLP_USERDATA, WM_CHAR, WM_DESTROY, WM_DPICHANGED, WM_HOTKEY, WM_IME_CHAR,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_SIZE,
-    WM_TIMER,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
+    WM_RBUTTONUP, WM_SIZE, WM_TIMER,
 };
 
 use super::clipboard::{copy_to_clipboard, paste_from_clipboard};
@@ -248,50 +248,57 @@ pub unsafe extern "system" fn wndproc(
                 // IME composition (the class is CS_IME). The system-owned
                 // composition window displays the preedit; this proc keeps it
                 // positioned at the terminal cursor and writes the committed
-                // string into the active tab's PTY. The settings panel has no
-                // IME input, so during it these messages are ignored.
+                // string into the active tab's PTY. Because the app does NOT
+                // draw the preedit itself, START/END and non-result
+                // COMPOSITION messages are forwarded to DefWindowProc (which
+                // routes them to the default IME window and returns its value)
+                // so the system composition window is shown and repainted —
+                // swallowing them makes the IME appear dead. Only the commit
+                // (GCS_RESULTSTR) is owned here, returning nonzero so the
+                // system does not also generate WM_IME_CHAR for the same text.
+                // The settings panel has no IME input; during it the messages
+                // still reach DefWindowProc but no text reaches the PTY.
                 WM_IME_STARTCOMPOSITION => {
-                    if app.settings.is_open() {
-                        return LRESULT(0);
+                    if !app.settings.is_open() {
+                        app.ime.composing = true;
+                        app.ime.pending_ime_char = false;
+                        app.ime.surrogate_high = None;
+                        if let Some(r) = app.ime_cursor_rect() {
+                            ime::position_at(hwnd, r);
+                        }
                     }
-                    app.ime.composing = true;
-                    app.ime.pending_ime_char = false;
-                    app.ime.surrogate_high = None;
-                    if let Some(r) = app.ime_cursor_rect() {
-                        ime::position_at(hwnd, r);
-                    }
-                    return LRESULT(0);
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 // The composition changed. A committed string (GCS_RESULTSTR)
-                // goes to the PTY; an in-progress preedit only re-positions the
-                // window as the cursor moves.
+                // goes to the PTY; an in-progress preedit re-positions the
+                // window and is forwarded so the default IME window repaints.
                 WM_IME_COMPOSITION => {
                     if app.settings.is_open() {
-                        return LRESULT(0);
+                        return DefWindowProcW(hwnd, msg, wparam, lparam);
                     }
                     if lparam.0 as u32 & GCS_RESULTSTR.0 != 0 {
                         ime::commit_result(hwnd, app);
                         app.ime.composing = false;
                         app.ime.pending_ime_char = true;
                         let _ = InvalidateRect(Some(hwnd), None, true);
-                        // Nonzero = processed, so the system will not post
-                        // WM_IME_CHAR for this same text (TSF IMEs). Legacy
-                        // IMEs that post WM_IME_CHAR anyway are deduped via
-                        // `pending_ime_char`.
+                        // Nonzero = the app owns the commit, so DefWindowProc
+                        // will not generate WM_IME_CHAR for this same text
+                        // (TSF IMEs). Legacy IMEs that post WM_IME_CHAR
+                        // anyway are deduped via `pending_ime_char`.
                         return LRESULT(1);
                     }
                     // Preedit still building: keep the composition window at
-                    // the cursor.
+                    // the cursor, then forward for the repaint.
                     if let Some(r) = app.ime_cursor_rect() {
                         ime::position_at(hwnd, r);
                     }
-                    return LRESULT(0);
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 WM_IME_ENDCOMPOSITION => {
                     app.ime.composing = false;
                     app.ime.pending_ime_char = false;
                     app.ime.surrogate_high = None;
-                    return LRESULT(0);
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
                 }
                 // Legacy-GDI IMEs deliver committed text one UTF-16 code unit
                 // per WM_IME_CHAR; this is the fallback path when the commit
@@ -308,6 +315,18 @@ pub unsafe extern "system" fn wndproc(
                     }
                     ime::write_ime_char(app, wparam.0 as u16);
                     let _ = InvalidateRect(Some(hwnd), None, true);
+                    return LRESULT(0);
+                }
+                // Losing focus ends any composition: Windows cancels the active
+                // IME composition on a focus change, but not every IME posts a
+                // matching WM_IME_ENDCOMPOSITION. Resetting here guarantees the
+                // `composing` flag can never get stuck (which would otherwise
+                // route every later WM_KEYDOWN to DefWindowProc, starving the
+                // terminal of input).
+                WM_KILLFOCUS => {
+                    app.ime.composing = false;
+                    app.ime.pending_ime_char = false;
+                    app.ime.surrogate_high = None;
                     return LRESULT(0);
                 }
                 // Left-button press: a press inside the tab bar focuses (or, on
