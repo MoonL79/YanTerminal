@@ -417,7 +417,9 @@ impl Renderer {
             // truncates at the cell edge instead of bleeding into the
             // neighboring cells or past the bar.
             if !cell.title.is_empty() {
-                let title_w = (cw - 4.0 - 14.0).max(0.0);
+                // At least 1.0: DWrite's CreateTextLayout needs a valid (>=0)
+                // box, and a sub-pixel cell should just render no title.
+                let title_w = (cw - 4.0 - 14.0).max(1.0);
                 let text: Vec<u16> = cell.title.encode_utf16().collect();
                 let layout: IDWriteTextLayout = unsafe {
                     self.font.factory.CreateTextLayout(&text, &self.font.text_format, title_w, ch)
