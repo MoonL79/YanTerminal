@@ -437,6 +437,7 @@ full_height = true
 command = "pwsh.exe"
 [background]
 opacity = 50
+image_opacity = 75
 [behavior]
 auto_hide_on_focus_lost = false
 [display]
@@ -466,6 +467,7 @@ new_tab = "ctrl+shift+n"
         assert!(cfg.full_height);
         assert_eq!(cfg.shell.command, "pwsh.exe");
         assert_eq!(cfg.background.opacity, 50);
+        assert_eq!(cfg.background.image_opacity, Some(75));
         assert!(!cfg.behavior.auto_hide_on_focus_lost);
         assert_eq!(cfg.display.default_screen, 1);
         assert_eq!(cfg.font.size, 13.0);
@@ -487,6 +489,7 @@ new_tab = "ctrl+shift+n"
         assert!(cfg2.full_height);
         assert_eq!(cfg2.shell.command, "pwsh.exe");
         assert_eq!(cfg2.background.opacity, 50);
+        assert_eq!(cfg2.background.image_opacity, Some(75));
         assert_eq!(cfg2.display.default_screen, 1);
         assert_eq!(cfg2.font.family, "Cascadia Mono");
         assert_eq!(cfg2.font.size, 13.0);

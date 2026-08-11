@@ -293,6 +293,7 @@ impl SettingsPanel {
                 v.push(field("theme.name", "配色主题", FieldValue::Text(c.theme_name.clone()), ValueKind::Text, false, None));
                 v.push(field("background.opacity", "背景不透明度", FieldValue::Num(c.background.opacity as f32), ValueKind::Num(0.0, 100.0), false, None));
                 v.push(field("background.image", "背景图片", FieldValue::Text(c.background.image.clone().unwrap_or_default()), ValueKind::File, false, None));
+                v.push(field("background.image_opacity", "图片不透明度", FieldValue::Num(c.background.image_opacity.unwrap_or(c.background.opacity) as f32), ValueKind::Num(0.0, 100.0), false, None));
                 v.push(field("image_fit", "图片适配方式", FieldValue::Enum(fit_index(c.background.image_fit)), ValueKind::Enum(vec!["铺满".into(), "拉伸".into(), "平铺".into()]), false, None));
                 v.push(color_field("background", "背景色", c.theme.background));
                 v.push(color_field("foreground", "前景色", c.theme.foreground));
@@ -565,6 +566,7 @@ impl SettingsPanel {
             (Category::Appearance, "background.image", FieldValue::Text(s)) => {
                 self.config.background.image = if s.trim().is_empty() { None } else { Some(s) };
             }
+            (Category::Appearance, "background.image_opacity", FieldValue::Num(n)) => self.config.background.image_opacity = Some(n as u8),
             (Category::Appearance, "image_fit", FieldValue::Enum(i)) => {
                 self.config.background.image_fit = match i { 1 => Fit::Stretch, 2 => Fit::Tile, _ => Fit::Cover };
             }
@@ -872,9 +874,9 @@ mod tests {
         p2.set_category(Category::Appearance);
         let f = p2.fields();
         let count = f.len();
-        // 9 non-color rows (3 terminal font + 2 tab font + theme + 3 bg) +
+        // 10 non-color rows (3 terminal font + 2 tab font + theme + 4 bg) +
         // 5 simple colors + 16 ANSI + 4 tab_bar.
-        assert_eq!(count, 9 + 5 + 16 + 4);
+        assert_eq!(count, 10 + 5 + 16 + 4);
         let colors: Vec<&str> = f.iter().filter(|x| matches!(x.kind, ValueKind::Color)).map(|x| x.key.as_str()).collect();
         assert_eq!(colors.len(), 25);
         assert!(colors.contains(&"normal.red"));
@@ -969,6 +971,26 @@ mod tests {
         assert_eq!(p.config().font.family, before);
         // And it must not start a text edit.
         assert!(p.editing().is_none());
+    }
+
+    #[test]
+    fn image_opacity_row_falls_back_and_edits_independently() {
+        // No image_opacity in the config → the row shows the fill opacity (40),
+        // preserving the historical "one opacity for both" look.
+        let cfg = load_from_str("[background]\nopacity = 40\nimage = 'C:\\x\\y.jpg'\n");
+        let mut p = open_panel(&cfg);
+        p.set_category(Category::Appearance);
+        p.set_focus(8); // Appearance row 8 == background.image_opacity
+        assert_eq!(p.fields()[8].value, FieldValue::Num(40.0));
+        // Editing the row writes an independent image opacity.
+        p.handle_key(0x0D, false, false, false); // start editing
+        for vk in ['7' as u16, '5' as u16] {
+            p.handle_key(vk, false, false, false);
+        }
+        p.handle_key(0x0D, false, false, false); // commit "75"
+        assert_eq!(p.config().background.image_opacity, Some(75));
+        // The fill opacity is untouched.
+        assert_eq!(p.config().background.opacity, 40);
     }
 
     #[test]
@@ -1084,7 +1106,7 @@ mod tests {
     fn color_edit_parses_hex_and_rejects_bad() {
         let mut p = open_panel(&default_config());
         p.set_category(Category::Appearance);
-        p.set_focus(9); // "background" is the 10th row (0-based 9)
+        p.set_focus(10); // "background" is the 11th row (0-based 10)
         p.handle_key(0x0D, false, false, false);
         for c in "#00ff00".chars() {
             let vk = match c {
@@ -1097,7 +1119,7 @@ mod tests {
         p.handle_key(0x0D, false, false, false);
         assert_eq!(p.config().theme.background, Rgb::new(0x00, 0xff, 0x00));
         // Bad hex stays in edit mode with an error.
-        p.set_focus(9);
+        p.set_focus(10);
         p.handle_key(0x0D, false, false, false);
         for c in "xyz".chars() {
             p.handle_key(c as u16, false, false, false);
@@ -1139,7 +1161,7 @@ mod tests {
     #[test]
     fn wheel_and_click_hit_testing() {
         let mut p = open_panel(&default_config());
-        p.set_category(Category::Appearance); // 34 rows
+        p.set_category(Category::Appearance); // 35 rows
         p.set_viewport(5);
         // Wheel down scrolls.
         assert_eq!(p.scroll(), 0);

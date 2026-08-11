@@ -1,10 +1,12 @@
 //! Background synthesis: the theme background color and an optional background
-//! image composited under ONE unified opacity.
+//! image, each with its own opacity.
 //!
-//! The user explicitly forbade independent per-layer opacities and any
-//! frosted-glass blur, so [`BackgroundLayer`] applies a single `alpha`
-//! (`config.opacity / 100`) to both the solid fill and the image. Terminal text
-//! and the cursor are drawn afterwards by the renderer at full opacity.
+//! The solid fill is drawn at `alpha` (`config.opacity / 100`); the image is
+//! drawn at `image_alpha` (`config.image_opacity / 100`). When
+//! `image_opacity` is unset it falls back to `opacity`, so a config that only
+//! sets one opacity keeps the historical "one opacity for both" look until the
+//! image is tuned separately. Terminal text and the cursor are drawn afterwards
+//! by the renderer at full opacity. No frosted-glass blur is applied.
 //!
 //! Images are decoded with Windows Imaging Component (WIC) into a
 //! `32bpp PBGRA` bitmap (`[`load_image`]`), which the Direct2D device context
@@ -40,9 +42,13 @@ pub struct BackgroundLayer {
     /// Base color (the theme background). The renderer refreshes this when the
     /// theme changes via [`crate::terminal::renderer::Renderer::update_theme`].
     pub color: Rgb,
-    /// Unified opacity in `0.0..=1.0`, derived from `config::Background::opacity`
-    /// (0-100). Applied to the solid fill AND the image; text stays opaque.
+    /// Opacity in `0.0..=1.0` for the solid fill, derived from
+    /// `config::Background::opacity` (0-100).
     pub alpha: f32,
+    /// Opacity in `0.0..=1.0` for the image, derived from
+    /// `config::Background::image_opacity` (0-100), falling back to `alpha`
+    /// when unset. Text stays opaque.
+    pub image_alpha: f32,
     /// Optional background image decoded to a Direct2D bitmap.
     pub image: Option<ID2D1Bitmap1>,
     /// How the image is fit into the terminal surface.
@@ -55,23 +61,25 @@ impl BackgroundLayer {
     /// bitmap from the WIC source).
     pub fn load(bg: &Background, theme_bg: Rgb, ctx: &ID2D1DeviceContext) -> BackgroundLayer {
         let alpha = (bg.opacity as f32 / 100.0).clamp(0.0, 1.0);
+        let image_alpha = (bg.image_opacity.unwrap_or(bg.opacity) as f32 / 100.0).clamp(0.0, 1.0);
         let image = bg.image.as_deref().and_then(|path| load_image(path, ctx));
         if bg.image.is_some() && image.is_none() {
             log::warn!("background image {:?} failed to load; falling back to solid color", bg.image);
         }
-        BackgroundLayer { color: theme_bg, alpha, image, fit: bg.image_fit }
+        BackgroundLayer { color: theme_bg, alpha, image_alpha, image, fit: bg.image_fit }
     }
 
-    /// Draw the background for the current frame: the solid fill and then the
-    /// image, both at [`Self::alpha`]. Text / the cursor drawn afterwards by the
-    /// renderer are unaffected (drawn fully opaque on top).
+    /// Draw the background for the current frame: the solid fill at
+    /// [`Self::alpha`] and then the image at [`Self::image_alpha`]. Text / the
+    /// cursor drawn afterwards by the renderer are unaffected (drawn fully
+    /// opaque on top).
     pub fn draw(&self, ctx: &ID2D1DeviceContext, size: (f32, f32)) {
         let (w, h) = size;
         if w <= 0.0 || h <= 0.0 {
             return;
         }
 
-        // Solid fill at the unified alpha. The frame was cleared to transparent
+        // Solid fill at the fill alpha. The frame was cleared to transparent
         // first, so this fill is what lets the desktop show through at
         // `alpha < 1.0`.
         let color = D2D1_COLOR_F {
@@ -85,9 +93,9 @@ impl BackgroundLayer {
             let _ = unsafe { ctx.FillRectangle(&rect, &brush) };
         }
 
-        // Image on top of the fill, at the same alpha.
+        // Image on top of the fill, at its own alpha.
         if let Some(image) = &self.image {
-            draw_image(ctx, image, self.fit, size, self.alpha);
+            draw_image(ctx, image, self.fit, size, self.image_alpha);
         }
     }
 }
@@ -225,5 +233,19 @@ mod tests {
         let alpha = (bg.opacity as f32 / 100.0).clamp(0.0, 1.0);
         assert_eq!(alpha, 1.0);
         assert_eq!(bg.image, None);
+        // The image falls back to the fill opacity until tuned separately.
+        let image_alpha = (bg.image_opacity.unwrap_or(bg.opacity) as f32 / 100.0).clamp(0.0, 1.0);
+        assert_eq!(image_alpha, 1.0);
+    }
+
+    #[test]
+    fn image_alpha_falls_back_to_opacity_unless_set() {
+        // Without image_opacity the image renders at the fill opacity — the
+        // historical "one opacity for both" look.
+        let bg = Background { opacity: 40, image: None, image_opacity: None, image_fit: Fit::Cover };
+        assert_eq!((bg.image_opacity.unwrap_or(bg.opacity) as f32 / 100.0), 0.4);
+        // Once tuned, the image gets its own alpha independently of the fill.
+        let bg = Background { opacity: 40, image: None, image_opacity: Some(75), image_fit: Fit::Cover };
+        assert_eq!((bg.image_opacity.unwrap_or(bg.opacity) as f32 / 100.0), 0.75);
     }
 }

@@ -199,10 +199,15 @@ impl Default for Shell {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Background {
-    /// 0-100 opacity percentage.
+    /// 0-100 opacity percentage for the solid background fill.
     pub opacity: u8,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// Independent 0-100 opacity percentage for the image. `None` falls back to
+    /// [`Self::opacity`], preserving the historical "one opacity for both"
+    /// behavior until the user tunes the image separately.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub image_opacity: Option<u8>,
     pub image_fit: Fit,
 }
 
@@ -211,6 +216,7 @@ impl Default for Background {
         Background {
             opacity: 100,
             image: None,
+            image_opacity: None,
             image_fit: Fit::Cover,
         }
     }
