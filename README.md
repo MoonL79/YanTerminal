@@ -61,8 +61,10 @@ YanTerminal 是一根"永远在后台待命"的终端:
 
 # 顶层键必须先于任何 [表] 声明(TOML 中表头之后无法回到根级,
 # 写在 [font] 之后的键会变成 font.xxx 而被静默忽略)
-tab_dock = "top"                # 默认 "top";取值 top | bottom | left | right
+tab_dock = "top"                # 默认 "top";标签栏停靠边,取值 top | bottom | left | right
 tab_max_width = 180             # 默认 180;单个 tab 的最大宽度(窗口 DIP 单位),按栏宽自适应每行 tab 数
+window_dock = "top"             # 默认 "top";窗口下拉展开/收起的屏幕边缘,取值 top | bottom | left | right(与 tab_dock 相互独立)
+full_height = false             # 默认 false;展开时占满整个停靠边工作区高度;false 时约为工作区的 45%
 # scrollback = 10000            # 默认 10000;每个标签页的滚动回看行数
 
 [shell]
@@ -71,8 +73,9 @@ args = ["-NoLogo"]              # 默认 [] ;附加命令行参数
 starting_directory = "C:\\Users\\me"   # 默认不设置;新标签页的起始目录
 
 [background]
-opacity = 90                    # 默认 100(0-100)。统一作用于背景色与背景图片
+opacity = 90                    # 默认 100(0-100)。纯色背景的透明度
 image = "C:\\wallpapers\\term.png"     # 默认不设置;背景图片路径(可选)
+image_opacity = 90              # 默认不设置(0-100);图片的独立透明度,不设置时跟随 opacity
 image_fit = "cover"             # 默认 "cover";取值 cover | stretch | tile
 
 [behavior]
@@ -115,6 +118,10 @@ family = "Cascadia Mono"        # 默认 "Consolas"
 size = 13.0                     # 默认 12.0(磅)
 weight = 400                    # 默认 400;常规 400,粗体 700
 
+[tab_font]                      # 标签栏自己的字体,与终端字体相互独立(默认同 [font])
+family = "Consolas"             # 默认 "Consolas"
+size = 12.0                     # 默认 12.0(磅)
+
 [keybindings]                   # 快捷键:动作名 → 组合键;缺省时使用默认表(见"快捷键表")
 # toggle_visible = "f12"        # 全局热键
 # new_tab = "ctrl+shift+t"
@@ -130,7 +137,7 @@ weight = 400                    # 默认 400;常规 400,粗体 700
 # open_settings = "ctrl+,"
 ```
 
-关于 **`background.opacity`**:它是**统一**的透明度——同一个 alpha 同时作用于背景色与背景图片(不叠加两层 alpha),文字与光标始终完全不透明。因此把 opacity 设成 `90`,背景图片和纯色背景会一起变透明,不会出现"图片叠在透明色上"的双重叠加。
+关于 **背景透明度**:`background.opacity` 只作用于纯色背景;`background.image_opacity` 独立作用于背景图片,未设置时图片跟随 `opacity`(保留旧的"一个透明度管两者"的默认行为)。两者都不会叠加两层 alpha,文字与光标始终完全不透明,因此不会出现"图片叠在透明色上"的双重叠加。
 
 关于 **`display`**:`follow_mouse_screen = true` 时,F12 展开总是跑到鼠标当前所在屏幕;此时 `default_screen` 被忽略。把它设为 `false` 后,F12 才展开到 `default_screen` 指定的屏幕。
 
@@ -192,16 +199,16 @@ weight = 400                    # 默认 400;常规 400,粗体 700
 
 按 **`Ctrl+,`**(可配置)打开窗口内绘制的设置面板,按类分 tab 编辑 `config.toml` 的任意字段:
 
-- **常规**:shell 命令 / 参数 / 起始目录、`tab_dock`、`tab_max_width`、`scrollback`。
-- **外观**:字体族 / 字号 / 字重、主题名、背景透明度 / 图片 / 适配,以及全部主题颜色(十六进制 `#rrggbb` 文本编辑)。
-- **行为**:失焦自动收起、作用域、跟随鼠标屏幕、默认屏幕。
+- **常规**:shell 命令 / 参数 / 起始目录、`tab_dock`(标签页停靠边)、`window_dock`(窗口隐藏方向)、`tab_max_width`、`scrollback`。
+- **外观**:终端字体(族 / 字号 / 字重)、标签栏字体(族 / 字号)、主题名、背景透明度 / 图片 / 图片不透明度 / 适配方式,以及全部主题颜色(十六进制 `#rrggbb` 文本编辑)。
+- **行为**:失焦自动收起、失焦隐藏范围、跟随鼠标屏幕、默认显示器编号、占据整个屏幕(`full_height`)。
 - **快捷键**:逐项进入"捕获"模式,按下目标组合键即绑定(纯修饰键不触发;`Esc` 取消捕获)。
 
 操作:`↑/↓` 移动焦点,`Enter` 进入编辑 / 翻转布尔 / 循环枚举 / 进入按键捕获,`←/→` 切换分类,滚轮滚动列表。编辑文本/数值/颜色时,`Enter` 提交(数值自动钳制到合法范围,颜色要求 `#rrggbb`),`Esc` 放弃。
 
 **显式保存**:修改只在内存中的工作副本进行,**`Ctrl+S` 或点"保存"按钮**才写入 `%APPDATA%\YanTerminal\config.toml` 并即时生效;`Esc` 或"取消"丢弃本次改动。
 
-标有 **"(重启后生效)"** 的字段(`shell.*`、`tab_dock`、`scrollback`)只写入文件,需要重启程序后生效;其余字段(字体、主题、背景、`tab_max_width`、快捷键、行为、显示)保存后立即生效。
+标有 **"(重启后生效)"** 的字段(`shell.*`、`window_dock`、`scrollback`)只写入文件,需要重启程序后生效;其余字段(`tab_dock`、`tab_max_width`、终端/标签栏字体、主题、背景、快捷键、行为、`full_height`、显示)保存后立即生效。
 
 ## Windows Terminal 配置复用
 
